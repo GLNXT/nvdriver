@@ -43,7 +43,17 @@ fi
 # this point must change neither what was checked nor what is installed, loaded or restored. nvidia_rs.ko and the
 # bridge come from the repository build when present (they replace the installed ones), else from the installed ones.
 STAGE="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
-trap 'rm -rf -- "${STAGE}"' EXIT
+_RELOAD_RUNTIME_RULE_WRITTEN=0
+_cleanup_reload_exit() {
+    rm -rf -- "${STAGE}"
+    if [ "${_RELOAD_RUNTIME_RULE_WRITTEN}" -eq 1 ] && [ ! -d /sys/module/nvidia_rs ]; then
+        rm -f /run/udev/rules.d/73-nvidia-rs-runtime.rules
+        if [ -S /run/udev/control ]; then
+            udevadm control --reload-rules || true
+        fi
+    fi
+}
+trap _cleanup_reload_exit EXIT
 stage_module() { # stage_module SRC: prints the private copy's path; fails when SRC is missing or cannot be copied
     if [ -z "$1" ] || [ ! -f "$1" ] || ! cp -- "$1" "${STAGE}/$(basename -- "$1")"; then
         echo "error: cannot copy ${1:-a required module}; nothing was replaced or torn down" >&2
@@ -291,15 +301,15 @@ fi
 # reload_stage1.sh runs standalone without sourcing bind_dev_nodes.sh's CLI entrypoint).
 apply_devnode_policy() {
     local params="/proc/driver/nvidia/params"
-    local uid=0 gid=0 mode_dec=438 mode_oct key val dst
+    local uid="${SAVED_DEV_UID}" gid="${SAVED_DEV_GID}" mode_dec="${SAVED_DEV_MODE_MASKED}" mode_oct key val dst
     if [ -r "$params" ]; then
         while IFS=: read -r key val; do
             val="${val#"${val%%[![:space:]]*}"}"
             val="${val%"${val##*[![:space:]]}"}"
             case "$key" in
-                DeviceFileUID) [[ "$val" =~ ^[0-9]+$ ]] && uid="$val" ;;
-                DeviceFileGID) [[ "$val" =~ ^[0-9]+$ ]] && gid="$val" ;;
-                DeviceFileMode) [[ "$val" =~ ^[0-9]+$ ]] && mode_dec="$val" ;;
+                DeviceFileUID) [[ "$val" =~ ^[0-9]+$ ]] && _fits_uint32 "$val" && uid="$((10#$val))" ;;
+                DeviceFileGID) [[ "$val" =~ ^[0-9]+$ ]] && _fits_uint32 "$val" && gid="$((10#$val))" ;;
+                DeviceFileMode) [[ "$val" =~ ^[0-9]+$ ]] && _fits_uint32 "$val" && mode_dec="$((10#$val))" ;;
             esac
         done < "$params"
     fi
@@ -418,6 +428,7 @@ _parse_reload_modprobe_line() {
     local _kw _mod _rest _tok _v
     read -r _kw _mod _rest <<< "$1"
     [ "$_kw" = "options" ] || return 0
+    _mod="${_mod//-/_}"
     case "$_mod" in nvidia_rs|nvidia) ;; *) return 0 ;; esac
     read -r -a _toks <<< "$_rest"
     for _tok in "${_toks[@]}"; do
@@ -446,16 +457,39 @@ _parse_reload_modprobe_line() {
     done
     return 0
 }
-if [ -r /proc/driver/nvidia/params ]; then
-    while IFS=: read -r _df_key _df_val; do
-        _df_val="${_df_val#"${_df_val%%[![:space:]]*}"}"
-        _df_val="${_df_val%"${_df_val##*[![:space:]]}"}"
-        case "$_df_key" in
-            DeviceFileUID) [[ "$_df_val" =~ ^[0-9]+$ ]] && SAVED_DEV_UID="$((10#$_df_val))" ;;
-            DeviceFileGID) [[ "$_df_val" =~ ^[0-9]+$ ]] && SAVED_DEV_GID="$((10#$_df_val))" ;;
-            DeviceFileMode) [[ "$_df_val" =~ ^[0-9]+$ ]] && SAVED_DEV_MODE_DEC="$((10#$_df_val))" ;;
-        esac
-    done < /proc/driver/nvidia/params
+if [ -e /sys/module/nvidia_rs ]; then
+    # Require a complete live DeviceFileUID/GID/Mode snapshot while nvidia_rs is loaded so
+    # reload never silently substitutes modprobe.d or 0666 defaults for a restrictive core.
+    _saw_uid=0
+    _saw_gid=0
+    _saw_mode=0
+    if [ -r /proc/driver/nvidia/params ]; then
+        while IFS=: read -r _df_key _df_val; do
+            _df_val="${_df_val#"${_df_val%%[![:space:]]*}"}"
+            _df_val="${_df_val%"${_df_val##*[![:space:]]}"}"
+            case "$_df_key" in
+                DeviceFileUID)  if [[ "$_df_val" =~ ^[0-9]+$ ]] && _fits_uint32 "$_df_val"; then SAVED_DEV_UID="$((10#$_df_val))"; _saw_uid=1; fi ;;
+                DeviceFileGID)  if [[ "$_df_val" =~ ^[0-9]+$ ]] && _fits_uint32 "$_df_val"; then SAVED_DEV_GID="$((10#$_df_val))"; _saw_gid=1; fi ;;
+                DeviceFileMode) if [[ "$_df_val" =~ ^[0-9]+$ ]] && _fits_uint32 "$_df_val"; then SAVED_DEV_MODE_DEC="$((10#$_df_val))"; _saw_mode=1; fi ;;
+            esac
+        done < /proc/driver/nvidia/params
+    fi
+    if [ "$_saw_uid" -ne 1 ] && [ -r /sys/module/nvidia_rs/parameters/NVreg_DeviceFileUID ]; then
+        _df_val="$(cat /sys/module/nvidia_rs/parameters/NVreg_DeviceFileUID 2>/dev/null || true)"
+        if [[ "$_df_val" =~ ^[0-9]+$ ]] && _fits_uint32 "$_df_val"; then SAVED_DEV_UID="$((10#$_df_val))"; _saw_uid=1; fi
+    fi
+    if [ "$_saw_gid" -ne 1 ] && [ -r /sys/module/nvidia_rs/parameters/NVreg_DeviceFileGID ]; then
+        _df_val="$(cat /sys/module/nvidia_rs/parameters/NVreg_DeviceFileGID 2>/dev/null || true)"
+        if [[ "$_df_val" =~ ^[0-9]+$ ]] && _fits_uint32 "$_df_val"; then SAVED_DEV_GID="$((10#$_df_val))"; _saw_gid=1; fi
+    fi
+    if [ "$_saw_mode" -ne 1 ] && [ -r /sys/module/nvidia_rs/parameters/NVreg_DeviceFileMode ]; then
+        _df_val="$(cat /sys/module/nvidia_rs/parameters/NVreg_DeviceFileMode 2>/dev/null || true)"
+        if [[ "$_df_val" =~ ^[0-9]+$ ]] && _fits_uint32 "$_df_val"; then SAVED_DEV_MODE_DEC="$((10#$_df_val))"; _saw_mode=1; fi
+    fi
+    if [ "$_saw_uid" -ne 1 ] || [ "$_saw_gid" -ne 1 ] || [ "$_saw_mode" -ne 1 ]; then
+        echo "error: nvidia_rs is loaded but its live DeviceFileUID/GID/Mode policy could not be completely read; refusing reload to avoid changing device permissions" >&2
+        exit 1
+    fi
 else
     for _mp_conf in /etc/modprobe.d/*.conf; do
         [ -r "$_mp_conf" ] || continue
@@ -488,6 +522,7 @@ sync_runtime_udev_policy() {
     mkdir -p /run/udev/rules.d
     # Lexicographically higher than /etc/udev/rules.d/72-nvidia-rs.rules so udev applies the
     # saved reload policy to early add events emitted on rollback rebind or replacement insmod.
+    _RELOAD_RUNTIME_RULE_WRITTEN=1
     cat > /run/udev/rules.d/73-nvidia-rs-runtime.rules <<EOF
 # Runtime override synced by reload_stage1.sh to match the saved DeviceFile policy.
 KERNEL=="nvidiactl", ${attrs}

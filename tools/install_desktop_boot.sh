@@ -262,6 +262,7 @@ _parse_udev_modprobe_line() {
     local _kw _mod _rest _tok _v
     read -r _kw _mod _rest <<< "$1"
     [ "$_kw" = "options" ] || return 0
+    _mod="${_mod//-/_}"
     case "$_mod" in nvidia_rs|nvidia) ;; *) return 0 ;; esac
     read -r -a _toks <<< "$_rest"
     for _tok in "${_toks[@]}"; do
@@ -503,6 +504,7 @@ _parse_boot_modprobe_line() {
     local _kw _mod _rest _tok _v
     read -r _kw _mod _rest <<< "$1"
     [ "$_kw" = "options" ] || return 0
+    _mod="${_mod//-/_}"
     case "$_mod" in nvidia_rs|nvidia) ;; *) return 0 ;; esac
     read -r -a _toks <<< "$_rest"
     for _tok in "${_toks[@]}"; do
@@ -555,34 +557,44 @@ DEVFILE_INSMOD_ARGS=(
     "NVreg_DeviceFileMode=${BOOT_DEV_MODE_MASKED}"
 )
 
-# Sync runtime udev rules with the current boot-time /etc/modprobe.d policy before loading
-# nvidia_rs or triggering udev so a stale install-time 72-nvidia-rs.rules cannot widen modes.
-# Clean up the runtime rule if startup fails before nvidia_rs binds so a later driver cannot inherit it.
-_cleanup_boot_runtime_rules() {
-    rm -f /run/udev/rules.d/73-nvidia-rs-runtime.rules
+# Sync runtime udev rules with the current boot-time /etc/modprobe.d policy.
+# - When nvidia_rs is not yet loaded, publish the runtime override BEFORE insmod so a stale
+#   install-time 72-nvidia-rs.rules cannot widen early device nodes; clean it up on EXIT only
+#   if nvidia_rs is still absent (if insmod succeeded and PCI bind later failed, retain the
+#   runtime rule matching the live loaded module's policy).
+# - When nvidia_rs is already loaded, validate ALL live module parameters (including owner,
+#   group, and effective mode) BEFORE publishing or reloading the runtime override so a
+#   refused boot hook never exposes nodes owned by a restrictive preloaded core.
+_sync_boot_runtime_rules() {
+    local _attrs="OWNER=\"${BOOT_DEV_UID}\", GROUP=\"${BOOT_DEV_GID}\", MODE=\"${BOOT_DEV_MODE_OCT}\""
+    mkdir -p /run/udev/rules.d
+    cat > /run/udev/rules.d/73-nvidia-rs-runtime.rules <<UDEV_EOF
+# Runtime override synced by nvidia-rs-boot.sh from current /etc/modprobe.d policy.
+KERNEL=="nvidiactl", ${_attrs}
+KERNEL=="nvidia[0-9]*", ${_attrs}
+KERNEL=="nvidia-modeset", ${_attrs}
+KERNEL=="nvidia-uvm", ${_attrs}
+KERNEL=="nvidia-rs-rmapi-ctl", ${_attrs}
+KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", ${_attrs}
+KERNEL=="nvidia-rs-uvm", ${_attrs}, SYMLINK+="nvidia-uvm"
+KERNEL=="nvidia-rs-modeset", ${_attrs}, SYMLINK+="nvidia-modeset"
+UDEV_EOF
     if [ -S /run/udev/control ]; then
-        udevadm control --reload-rules || true
+        udevadm control --reload-rules
     fi
 }
-trap _cleanup_boot_runtime_rules EXIT
-_BOOT_UDEV_ATTRS="OWNER=\"${BOOT_DEV_UID}\", GROUP=\"${BOOT_DEV_GID}\", MODE=\"${BOOT_DEV_MODE_OCT}\""
-mkdir -p /run/udev/rules.d
-cat > /run/udev/rules.d/73-nvidia-rs-runtime.rules <<UDEV_EOF
-# Runtime override synced by nvidia-rs-boot.sh from current /etc/modprobe.d policy.
-KERNEL=="nvidiactl", ${_BOOT_UDEV_ATTRS}
-KERNEL=="nvidia[0-9]*", ${_BOOT_UDEV_ATTRS}
-KERNEL=="nvidia-modeset", ${_BOOT_UDEV_ATTRS}
-KERNEL=="nvidia-uvm", ${_BOOT_UDEV_ATTRS}
-KERNEL=="nvidia-rs-rmapi-ctl", ${_BOOT_UDEV_ATTRS}
-KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", ${_BOOT_UDEV_ATTRS}
-KERNEL=="nvidia-rs-uvm", ${_BOOT_UDEV_ATTRS}, SYMLINK+="nvidia-uvm"
-KERNEL=="nvidia-rs-modeset", ${_BOOT_UDEV_ATTRS}, SYMLINK+="nvidia-modeset"
-UDEV_EOF
-if [ -S /run/udev/control ]; then
-    udevadm control --reload-rules
-fi
+_cleanup_boot_runtime_rules() {
+    if [ ! -d /sys/module/nvidia_rs ]; then
+        rm -f /run/udev/rules.d/73-nvidia-rs-runtime.rules
+        if [ -S /run/udev/control ]; then
+            udevadm control --reload-rules || true
+        fi
+    fi
+}
 
 if [ ! -d /sys/module/nvidia_rs ]; then
+    trap _cleanup_boot_runtime_rules EXIT
+    _sync_boot_runtime_rules
     # uvm_sysfs_compat: libcuda needs /sys/module/nvidia_uvm/initstate for the built-in UVM (cuInit 999 without it)
     insmod "${MOD_DIR}/nvidia_rs.ko" \
         compat_chardev_major=1 \
@@ -621,7 +633,7 @@ else
         check_nvidia_rs_param "${arg%%=*}" "${arg#*=}"
     done
     # Verify the already-loaded module matches the persistent modprobe.d DeviceFile policy
-    # before triggering udev, so 72-nvidia-rs.rules cannot diverge from the loaded module.
+    # before activating runtime udev rules or triggering udev.
     check_nvidia_rs_param NVreg_DeviceFileUID "${BOOT_DEV_UID}"
     check_nvidia_rs_param NVreg_DeviceFileGID "${BOOT_DEV_GID}"
     _live_mode_raw="$(cat /sys/module/nvidia_rs/parameters/NVreg_DeviceFileMode 2>/dev/null || true)"
@@ -629,6 +641,7 @@ else
         echo "nvidia-rs-boot: loaded NVreg_DeviceFileMode='${_live_mode_raw}' does not match expected effective mode '${BOOT_DEV_MODE_MASKED}'" >&2
         exit 1
     fi
+    _sync_boot_runtime_rules
 fi
 
 if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
@@ -644,15 +657,15 @@ trap - EXIT
 # /usr/local/sbin/nvidia-rs-boot.sh runs standalone at early boot without the repo tree).
 apply_devnode_policy() {
     local params="/proc/driver/nvidia/params"
-    local uid=0 gid=0 mode_dec=438 mode_oct key val dst
+    local uid="${BOOT_DEV_UID}" gid="${BOOT_DEV_GID}" mode_dec="${BOOT_DEV_MODE_MASKED}" mode_oct key val dst
     if [ -r "$params" ]; then
         while IFS=: read -r key val; do
             val="${val#"${val%%[![:space:]]*}"}"
             val="${val%"${val##*[![:space:]]}"}"
             case "$key" in
-                DeviceFileUID) [[ "$val" =~ ^[0-9]+$ ]] && uid="$val" ;;
-                DeviceFileGID) [[ "$val" =~ ^[0-9]+$ ]] && gid="$val" ;;
-                DeviceFileMode) [[ "$val" =~ ^[0-9]+$ ]] && mode_dec="$val" ;;
+                DeviceFileUID) [[ "$val" =~ ^[0-9]+$ ]] && _fits_uint32 "$val" && uid="$((10#$val))" ;;
+                DeviceFileGID) [[ "$val" =~ ^[0-9]+$ ]] && _fits_uint32 "$val" && gid="$((10#$val))" ;;
+                DeviceFileMode) [[ "$val" =~ ^[0-9]+$ ]] && _fits_uint32 "$val" && mode_dec="$((10#$val))" ;;
             esac
         done < "$params"
     fi
