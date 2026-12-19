@@ -557,6 +557,14 @@ DEVFILE_INSMOD_ARGS=(
 
 # Sync runtime udev rules with the current boot-time /etc/modprobe.d policy before loading
 # nvidia_rs or triggering udev so a stale install-time 72-nvidia-rs.rules cannot widen modes.
+# Clean up the runtime rule if startup fails before nvidia_rs binds so a later driver cannot inherit it.
+_cleanup_boot_runtime_rules() {
+    rm -f /run/udev/rules.d/73-nvidia-rs-runtime.rules
+    if [ -S /run/udev/control ]; then
+        udevadm control --reload-rules || true
+    fi
+}
+trap _cleanup_boot_runtime_rules EXIT
 _BOOT_UDEV_ATTRS="OWNER=\"${BOOT_DEV_UID}\", GROUP=\"${BOOT_DEV_GID}\", MODE=\"${BOOT_DEV_MODE_OCT}\""
 mkdir -p /run/udev/rules.d
 cat > /run/udev/rules.d/73-nvidia-rs-runtime.rules <<UDEV_EOF
@@ -630,6 +638,7 @@ if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
     echo "nvidia-rs-boot: failed to bind ${PCI_BDF} to nvidia_rs" >&2
     exit 1
 fi
+trap - EXIT
 
 # Ensure standard device node permissions match /proc/driver/nvidia/params (inlined here because
 # /usr/local/sbin/nvidia-rs-boot.sh runs standalone at early boot without the repo tree).
