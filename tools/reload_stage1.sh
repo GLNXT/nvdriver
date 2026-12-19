@@ -397,53 +397,65 @@ rollback_teardown() {
     exit 1
 }
 
-echo "=== 1. Stopping ${DM_SERVICE} ==="
-nv_rs_dm "${INIT_SYSTEM}" stop "${DM_SERVICE}" || true
-
-# Give GUI apps a few seconds to release /dev/dri/* and /dev/nvidia*
-for _ in $(seq 1 20); do
-    if ! lsof /dev/dri/card0 /dev/dri/renderD128 /dev/nvidiactl /dev/nvidia0 /dev/nvidia-modeset >/dev/null 2>&1; then
-        break
-    fi
-    sleep 0.5
-done
-
-REMOVED_MODS=()
-UNBOUND_NVIDIA_RS=0
-SAVED_MODESET_ARGS=()
-if [ -r /sys/module/nvidia_rs_modeset/parameters/modeset_sysfs_compat ]; then
-    case "$(cat /sys/module/nvidia_rs_modeset/parameters/modeset_sysfs_compat 2>/dev/null || true)" in
-        Y|y|1) SAVED_MODESET_ARGS+=("modeset_sysfs_compat=1") ;;
-        N|n|0) SAVED_MODESET_ARGS+=("modeset_sysfs_compat=0") ;;
-    esac
-fi
 SAVED_DEV_UID=0
 SAVED_DEV_GID=0
 SAVED_DEV_MODE_DEC=438
-DEVFILE_INSMOD_ARGS=()
+_parse_reload_modprobe_line() {
+    local _kw _mod _rest _tok _v
+    read -r _kw _mod _rest <<< "$1"
+    [ "$_kw" = "options" ] || return 0
+    case "$_mod" in nvidia_rs|nvidia) ;; *) return 0 ;; esac
+    read -r -a _toks <<< "$_rest"
+    for _tok in "${_toks[@]}"; do
+        case "$_tok" in
+            \#*) break ;;
+            NVreg_DeviceFileUID=*)
+                _v="${_tok#*=}"
+                [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && SAVED_DEV_UID="$((_v))" ;;
+            NVreg_DeviceFileGID=*)
+                _v="${_tok#*=}"
+                [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && SAVED_DEV_GID="$((_v))" ;;
+            NVreg_DeviceFileMode=*)
+                _v="${_tok#*=}"
+                [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && SAVED_DEV_MODE_DEC="$((_v))" ;;
+        esac
+    done
+    return 0
+}
 if [ -r /proc/driver/nvidia/params ]; then
     while IFS=: read -r _df_key _df_val; do
         _df_val="${_df_val#"${_df_val%%[![:space:]]*}"}"
         _df_val="${_df_val%"${_df_val##*[![:space:]]}"}"
         case "$_df_key" in
-            DeviceFileUID)
-                if [[ "$_df_val" =~ ^[0-9]+$ ]]; then
-                    SAVED_DEV_UID="$((10#$_df_val))"
-                    DEVFILE_INSMOD_ARGS+=("NVreg_DeviceFileUID=${SAVED_DEV_UID}")
-                fi ;;
-            DeviceFileGID)
-                if [[ "$_df_val" =~ ^[0-9]+$ ]]; then
-                    SAVED_DEV_GID="$((10#$_df_val))"
-                    DEVFILE_INSMOD_ARGS+=("NVreg_DeviceFileGID=${SAVED_DEV_GID}")
-                fi ;;
-            DeviceFileMode)
-                if [[ "$_df_val" =~ ^[0-9]+$ ]]; then
-                    SAVED_DEV_MODE_DEC="$((10#$_df_val))"
-                    DEVFILE_INSMOD_ARGS+=("NVreg_DeviceFileMode=${SAVED_DEV_MODE_DEC}")
-                fi ;;
+            DeviceFileUID) [[ "$_df_val" =~ ^[0-9]+$ ]] && SAVED_DEV_UID="$((10#$_df_val))" ;;
+            DeviceFileGID) [[ "$_df_val" =~ ^[0-9]+$ ]] && SAVED_DEV_GID="$((10#$_df_val))" ;;
+            DeviceFileMode) [[ "$_df_val" =~ ^[0-9]+$ ]] && SAVED_DEV_MODE_DEC="$((10#$_df_val))" ;;
         esac
     done < /proc/driver/nvidia/params
+else
+    for _mp_conf in /etc/modprobe.d/*.conf; do
+        [ -r "$_mp_conf" ] || continue
+        _line=""
+        while IFS= read -r _part || [ -n "$_part" ]; do
+            if [[ "$_part" == *\\ ]]; then
+                _line+="${_part%\\} "
+                continue
+            fi
+            _line+="$_part"
+            _parse_reload_modprobe_line "$_line"
+            _line=""
+        done < "$_mp_conf"
+        if [ -n "$_line" ]; then
+            _parse_reload_modprobe_line "$_line"
+        fi
+    done
 fi
+SAVED_DEV_MODE_MASKED=$(( SAVED_DEV_MODE_DEC & 0666 ))
+DEVFILE_INSMOD_ARGS=(
+    "NVreg_DeviceFileUID=${SAVED_DEV_UID}"
+    "NVreg_DeviceFileGID=${SAVED_DEV_GID}"
+    "NVreg_DeviceFileMode=${SAVED_DEV_MODE_MASKED}"
+)
 
 sync_runtime_udev_policy() {
     local uid="$1" gid="$2" mode_dec="$3" mode_oct attrs
@@ -468,9 +480,30 @@ EOF
     fi
 }
 
-# Install the runtime udev override before teardown/unbind so rollback rebinds and replacement
-# insmod device add events both preserve the saved policy without transient widening.
-sync_runtime_udev_policy "${SAVED_DEV_UID}" "${SAVED_DEV_GID}" "${SAVED_DEV_MODE_DEC}"
+# Sync the runtime udev override BEFORE stopping the display manager or tearing down modules
+# so a udev reload failure aborts cleanly without leaving the display manager stopped.
+sync_runtime_udev_policy "${SAVED_DEV_UID}" "${SAVED_DEV_GID}" "${SAVED_DEV_MODE_MASKED}"
+
+echo "=== 1. Stopping ${DM_SERVICE} ==="
+nv_rs_dm "${INIT_SYSTEM}" stop "${DM_SERVICE}" || true
+
+# Give GUI apps a few seconds to release /dev/dri/* and /dev/nvidia*
+for _ in $(seq 1 20); do
+    if ! lsof /dev/dri/card0 /dev/dri/renderD128 /dev/nvidiactl /dev/nvidia0 /dev/nvidia-modeset >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.5
+done
+
+REMOVED_MODS=()
+UNBOUND_NVIDIA_RS=0
+SAVED_MODESET_ARGS=()
+if [ -r /sys/module/nvidia_rs_modeset/parameters/modeset_sysfs_compat ]; then
+    case "$(cat /sys/module/nvidia_rs_modeset/parameters/modeset_sysfs_compat 2>/dev/null || true)" in
+        Y|y|1) SAVED_MODESET_ARGS+=("modeset_sysfs_compat=1") ;;
+        N|n|0) SAVED_MODESET_ARGS+=("modeset_sysfs_compat=0") ;;
+    esac
+fi
 
 echo "=== 2. Unloading Stage 1/2 modules ==="
 for mod in nvidia_rs_drm nvidia_rs_modeset nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge; do
