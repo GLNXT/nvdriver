@@ -400,6 +400,20 @@ rollback_teardown() {
 SAVED_DEV_UID=0
 SAVED_DEV_GID=0
 SAVED_DEV_MODE_DEC=438
+_fits_uint32() {
+    local _t="$1" _d _base
+    case "$_t" in
+        0[xX]*) _d="${_t:2}"; _base=16 ;;
+        0*)     _d="${_t:1}"; _base=8 ;;
+        *)      _d="$_t";     _base=10 ;;
+    esac
+    _d="${_d#"${_d%%[!0]*}"}"
+    case "$_base" in
+        16) [ "${#_d}" -le 8 ] ;;
+        8)  [ "${#_d}" -le 11 ] && (( 8#${_d:-0} <= 4294967295 )) ;;
+        *)  [ "${#_d}" -le 10 ] && { [ "${#_d}" -lt 10 ] || [[ "$_d" < "4294967296" ]]; } ;;
+    esac
+}
 _parse_reload_modprobe_line() {
     local _kw _mod _rest _tok _v
     read -r _kw _mod _rest <<< "$1"
@@ -409,15 +423,25 @@ _parse_reload_modprobe_line() {
     for _tok in "${_toks[@]}"; do
         case "$_tok" in
             \#*) break ;;
-            NVreg_DeviceFileUID=*)
+        esac
+        if [[ "$_tok" == \"*\" && "${#_tok}" -ge 2 ]]; then
+            _tok="${_tok#\"}"
+            _tok="${_tok%\"}"
+        fi
+        case "$_tok" in
+            NVreg_DeviceFileUID=*|NVreg_DeviceFileGID=*|NVreg_DeviceFileMode=*)
                 _v="${_tok#*=}"
-                [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && SAVED_DEV_UID="$((_v))" ;;
-            NVreg_DeviceFileGID=*)
-                _v="${_tok#*=}"
-                [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && SAVED_DEV_GID="$((_v))" ;;
-            NVreg_DeviceFileMode=*)
-                _v="${_tok#*=}"
-                [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && SAVED_DEV_MODE_DEC="$((_v))" ;;
+                if [[ "$_v" == \"*\" && "${#_v}" -ge 2 ]]; then
+                    _v="${_v#\"}"
+                    _v="${_v%\"}"
+                fi
+                if [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && _fits_uint32 "$_v"; then
+                    case "${_tok%%=*}" in
+                        NVreg_DeviceFileUID)  SAVED_DEV_UID="$((_v))" ;;
+                        NVreg_DeviceFileGID)  SAVED_DEV_GID="$((_v))" ;;
+                        NVreg_DeviceFileMode) SAVED_DEV_MODE_DEC="$((_v))" ;;
+                    esac
+                fi ;;
         esac
     done
     return 0
