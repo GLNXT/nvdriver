@@ -84,6 +84,92 @@ class TestSymbolConformance(unittest.TestCase):
         self.assertEqual(stock_abi.uvm_symbol_count("580.178.04"), 76)
         self.assertEqual(stock_abi.uvm_symbol_count("620.73.04"), 79)
 
+    def test_stock_module_resolves_debian_nvidia_current_and_alias_fallbacks(self) -> None:
+        self.assertEqual(stock_abi.stock_module_candidates("nvidia"), ["nvidia", "nvidia-current"])
+        self.assertEqual(
+            stock_abi.stock_module_candidates("nvidia-uvm"),
+            ["nvidia-uvm", "nvidia-current-uvm"],
+        )
+        self.assertEqual(
+            stock_abi.stock_module_candidates("nvidia-modeset"),
+            ["nvidia-modeset", "nvidia-current-modeset"],
+        )
+        self.assertEqual(
+            stock_abi.stock_module_candidates("nvidia-drm"),
+            ["nvidia-drm", "nvidia-current-drm"],
+        )
+
+        # Debian 13 layout: nvidia-uvm missing, nvidia-current-uvm present.
+        debian_map = {
+            "nvidia-current": "/lib/modules/6.12/updates/dkms/nvidia-current.ko.xz",
+            "nvidia-current-uvm": "/lib/modules/6.12/updates/dkms/nvidia-current-uvm.ko.xz",
+            "nvidia-current-modeset": "/lib/modules/6.12/updates/dkms/nvidia-current-modeset.ko.xz",
+            "nvidia-current-drm": "/lib/modules/6.12/updates/dkms/nvidia-current-drm.ko.xz",
+        }
+
+        def fake_debian_run(cmd, **_kwargs):
+            if Path(cmd[0]).name == "modinfo" and cmd[1] == "-n":
+                target = cmd[2]
+                if target in debian_map:
+                    return subprocess.CompletedProcess(cmd, 0, debian_map[target] + "\n", "")
+                return subprocess.CompletedProcess(cmd, 1, "", f"modinfo: ERROR: Module {target} not found.\n")
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+
+        with mock.patch.dict("os.environ", {}, clear=True), \
+                mock.patch.object(stock_abi.subprocess, "run", side_effect=fake_debian_run):
+            self.assertEqual(
+                uvm_check.stock_module(None, "NV_RS_STOCK_UVM_KO", "nvidia-uvm"),
+                Path(debian_map["nvidia-current-uvm"]),
+            )
+            self.assertEqual(
+                uvm_check.stock_module(None, "NV_RS_STOCK_NVIDIA_KO", "nvidia"),
+                Path(debian_map["nvidia-current"]),
+            )
+            self.assertEqual(
+                ms_check.stock_module(None, "NV_RS_STOCK_MODESET_KO", "nvidia-modeset"),
+                Path(debian_map["nvidia-current-modeset"]),
+            )
+            self.assertEqual(
+                ms_check.stock_module(None, "NV_RS_STOCK_DRM_KO", "nvidia-drm"),
+                Path(debian_map["nvidia-current-drm"]),
+            )
+
+        # Custom alias resolved via modprobe --resolve-alias.
+        def fake_alias_run(cmd, **_kwargs):
+            exe = Path(cmd[0]).name
+            if exe == "modinfo" and cmd[1] == "-n":
+                if cmd[2] == "nvidia-open-uvm":
+                    return subprocess.CompletedProcess(cmd, 0, "/lib/modules/x/nvidia-open-uvm.ko.zst\n", "")
+                return subprocess.CompletedProcess(cmd, 1, "", "not found\n")
+            if exe == "modprobe" and cmd[1] == "--resolve-alias":
+                return subprocess.CompletedProcess(cmd, 0, "nvidia-open-uvm\n", "")
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+
+        with mock.patch.dict("os.environ", {}, clear=True), \
+                mock.patch.object(stock_abi.subprocess, "run", side_effect=fake_alias_run):
+            self.assertEqual(
+                stock_abi.resolve_stock_module(
+                    None, "NV_RS_STOCK_UVM_KO", "nvidia-uvm",
+                    modinfo_bin="modinfo", modprobe_bin="modprobe",
+                ),
+                Path("/lib/modules/x/nvidia-open-uvm.ko.zst"),
+            )
+
+        # All candidates missing raises CalledProcessError.
+        def fake_missing(cmd, **_kwargs):
+            return subprocess.CompletedProcess(cmd, 1, "", "modinfo: ERROR: missing\n")
+
+        err_buf = io.StringIO()
+        with mock.patch.dict("os.environ", {}, clear=True), \
+                mock.patch.object(stock_abi.subprocess, "run", side_effect=fake_missing), \
+                redirect_stderr(err_buf):
+            with self.assertRaises(subprocess.CalledProcessError):
+                stock_abi.resolve_stock_module(
+                    None, "NV_RS_STOCK_UVM_KO", "nvidia-uvm",
+                    modinfo_bin="modinfo", modprobe_bin="",
+                )
+        self.assertIn("missing", err_buf.getvalue())
+
     def test_main_refuses_a_stock_tree_of_another_release(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ko = Path(tmp) / "stock.ko"
