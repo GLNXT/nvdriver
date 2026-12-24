@@ -1104,13 +1104,16 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
     def test_suite_summaries_fail_closed_on_deeply_nested_malformed_and_nan_json(self) -> None:
         bad_lines = [
             ("ValueError", '{"passed": false, "elapsed_ms": NaN}'),
+            ("ValueError", '{"pa\\u0073sed": false, "elapsed_ms": NaN}'),
             ("ValueError", '{"passed": true, "elapsed_ms": NaN}'),
             ("ValueError", '{"passed": true, "elapsed_ms": Infinity}'),
             ("ValueError", '{"passed": true, "elapsed_ms": -Infinity}'),
             ("ValueError", '{"passed": true, "elapsed_ms": 1e400}'),
             ("ValueError", '{"passed": true, "elapsed_ms": -1e400}'),
             ("JSONDecodeError", '{"passed": false, broken}'),
+            ("JSONDecodeError", '{"pa\\u0073sed": false, broken}'),
             ("truncated", '{"passed": false, "elapsed_ms": 1.0'),
+            ("truncated", '{"pa\\u0073sed": false, "elapsed_ms": 1.0'),
         ]
         for expected_err, bad_line in bad_lines:
             with self.subTest(bad_line=bad_line[:60]):

@@ -1758,25 +1758,42 @@ def validate_inputs(args: Any, sys_root: Path = Path("/sys")) -> Optional[str]:
     return next((c for c in checks if c), None)
 
 
-_SUITE_SUMMARY_KEY_RE = re.compile(r'"passed"\s*:')
+_SUITE_SUMMARY_PLAIN_KEY_RE = re.compile(r'"passed"\s*:')
+_SUITE_SUMMARY_ANY_KEY_RE = re.compile(r'"((?:[^"\\]|\\.)*)"\s*:')
+
+
+def _looks_like_suite_summary_line(line: str) -> bool:
+    """True when `line` contains a JSON member name decoding to `"passed"` (including `\\uXXXX` escapes)."""
+    if '"passed"' in line and _SUITE_SUMMARY_PLAIN_KEY_RE.search(line):
+        return True
+    for match in _SUITE_SUMMARY_ANY_KEY_RE.finditer(line):
+        raw_key = match.group(1)
+        if "\\" not in raw_key:
+            continue
+        try:
+            if json.loads(f'"{raw_key}"') == "passed":
+                return True
+        except (json.JSONDecodeError, ValueError):
+            continue
+    return False
 
 
 def parse_suite_summaries(text: str) -> List[Dict[str, Any]]:
     """Every `{...}` line of `text` that parses as a strict JSON object with a `passed` key, in order.
 
-    Lines that look like suite JSON summaries (starting with `{` and containing `"passed":`)
-    but fail strict JSON decoding (e.g. truncated JSON, `NaN`/`Infinity`, non-finite float, or
-    excessive nesting) are recorded as explicit failure entries (`passed: False`) so malformed
-    summaries always fail closed rather than being silently dropped.
+    Lines that look like suite JSON summaries (starting with `{` and containing a `"passed"` key,
+    even when escaped such as `"pa\\u0073sed"`) but fail strict JSON decoding (e.g. truncated JSON,
+    `NaN`/`Infinity`, non-finite float, or excessive nesting) are recorded as explicit failure
+    entries (`passed: False`) so malformed summaries always fail closed rather than being silently
+    dropped.
     """
     found: List[Dict[str, Any]] = []
     for line in text.splitlines():
         t = line.strip()
         if not t.startswith("{"):
             continue
-        looks_like_suite = bool(_SUITE_SUMMARY_KEY_RE.search(t))
         if not t.endswith("}"):
-            if looks_like_suite:
+            if _looks_like_suite_summary_line(t):
                 found.append({
                     "passed": False,
                     "parse_error": "truncated suite JSON summary",
@@ -1786,7 +1803,7 @@ def parse_suite_summaries(text: str) -> List[Dict[str, Any]]:
         try:
             obj = strict_json_loads(t)
         except (json.JSONDecodeError, ValueError, RecursionError) as exc:
-            if looks_like_suite:
+            if _looks_like_suite_summary_line(t):
                 found.append({
                     "passed": False,
                     "parse_error": f"{type(exc).__name__}: {exc}",

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import signal
@@ -285,8 +286,14 @@ def _gpu_metrics(gpu: Any) -> dict[str, Any]:
 
 def _diff(a: Any, b: Any, digits: int) -> float | None:
     def num(x: Any) -> bool:
-        return isinstance(x, (int, float)) and not isinstance(x, bool)
-    return round(b - a, digits) if num(a) and num(b) else None
+        return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    if not (num(a) and num(b)):
+        return None
+    diff = b - a
+    if not math.isfinite(diff):
+        return None
+    delta = round(diff, digits)
+    return delta if math.isfinite(delta) else None
 
 
 def extract_telemetry_metrics(

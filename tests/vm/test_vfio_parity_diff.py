@@ -422,9 +422,30 @@ class VfioParityDiffTests(unittest.TestCase):
         asym = _compare({"state": "passed", "passed": True}, stock_asym, {"state": "passed", "passed": True}, rust_asym)
         self.assertEqual(asym["not_exercised"], ["suite.rust_only_unsupported", "suite.stock_only_skipped"])
         # Malformed / NaN suite summary fails parity even if followed by a passing summary.
-        nan_log = '{"passed": false, "elapsed_ms": NaN}\n{"passed": true}\n' + tele
-        nan_res = _compare({"state": "passed", "passed": True}, nan_log, {"state": "passed", "passed": True}, nan_log)
-        self.assertFalse(nan_res["passed"])
+        for bad_line in (
+            '{"passed": false, "elapsed_ms": NaN}',
+            '{"pa\\u0073sed": false, "elapsed_ms": NaN}',
+        ):
+            nan_log = bad_line + '\n{"passed": true}\n' + tele
+            nan_res = _compare({"state": "passed", "passed": True}, nan_log, {"state": "passed", "passed": True}, nan_log)
+            self.assertFalse(nan_res["passed"], bad_line)
+
+    def test_diff_overflow_returns_none_and_compare_only_publishes_cleanly(self) -> None:
+        self.assertEqual(vdiff._diff(1000.0, 1005.0, 1), 5.0)
+        self.assertIsNone(vdiff._diff(-1e308, 1e308, 1))
+        self.assertIsNone(vdiff._diff(float("nan"), 1.0, 1))
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (s, _), (r, _) = self._pair(
+                p,
+                s=dict(report_extra={"elapsed_ms": -1e308}),
+                r=dict(report_extra={"elapsed_ms": 1e308}),
+            )
+            out_dir = p / "o"
+            self._cli(self._co(s, r, "--out-dir", str(out_dir)))
+            published = json.loads((out_dir / "parity.json").read_text())
+            self.assertIn(published["state"], ("passed", "failed"))
+            self.assertIsNone(published["perf_delta"]["elapsed_ms_diff"])
 
     def test_verdict_problem_and_compare_only_reject_teardown_unconfirmed_and_nan(self) -> None:
         passed_unconfirmed = {"state": "passed", "passed": True, "live_children": [], "teardown_unconfirmed": True}
