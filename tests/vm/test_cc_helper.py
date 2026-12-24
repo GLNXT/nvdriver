@@ -51,7 +51,7 @@ class CcHelperTests(unittest.TestCase):
             prev_cwd = os.getcwd()
             try:
                 os.chdir(td)
-                expected = os.path.join(os.getcwd(), "cc dir", "my cc")
+                expected = os.path.join(os.getcwd(), "./cc dir/my cc")
                 bare = cc_cmd({"CC": "./cc dir/my cc"})
                 quoted = cc_cmd({"CC": "'./cc dir/my cc' -std=c11"})
             finally:
@@ -59,6 +59,26 @@ class CcHelperTests(unittest.TestCase):
             self.assertEqual(bare, [expected])
             self.assertEqual(quoted, [expected, "-std=c11"])
             subprocess.run(bare, cwd=other_cwd, check=True)
+
+    def test_preserves_symlink_parent_traversal_for_relative_compiler_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as other_cwd:
+            root = Path(td)
+            (root / "tools" / "bin").mkdir(parents=True)
+            real_cc = root / "tools" / "cc"
+            real_cc.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            real_cc.chmod(real_cc.stat().st_mode | stat.S_IXUSR)
+            work = root / "work"
+            work.mkdir()
+            (work / "toolchain").symlink_to("../tools/bin")
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(work)
+                resolved = cc_cmd({"CC": "./toolchain/../cc"})
+                expected = os.path.join(os.getcwd(), "./toolchain/../cc")
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual(resolved, [expected])
+            subprocess.run(resolved, cwd=other_cwd, check=True)
 
     def test_reads_process_environ_when_env_is_none(self) -> None:
         with mock.patch.dict(os.environ, {"CC": "env cc -O1"}, clear=False):

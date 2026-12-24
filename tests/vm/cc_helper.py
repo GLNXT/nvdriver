@@ -10,7 +10,7 @@ import subprocess
 
 def _resolve_relative_executable(argv: list[str]) -> list[str]:
     if argv and (os.sep in argv[0] or (os.altsep and os.altsep in argv[0])) and not os.path.isabs(argv[0]):
-        return [os.path.abspath(argv[0]), *argv[1:]]
+        return [os.path.join(os.getcwd(), argv[0]), *argv[1:]]
     return argv
 
 
