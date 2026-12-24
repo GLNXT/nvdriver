@@ -1081,25 +1081,41 @@ def cuda_cleanup_and_mismatch_cases():
             super().__init__()
             self.update_res = update_res
             self.graph_n = 0
+            self.stream_handle = None
+            self.exec_handle = None
             self.instantiated_from = None
+            self.updated_exec = None
             self.updated_with = None
+            self.launches = []
 
         def has(self, name):
             return name == "cuGraphExecUpdate_v2"
 
         def raw(self, name, *a):
+            if name == "cuStreamCreate":
+                self.calls.append(name)
+                self.stream_handle = 0x401
+                a[0]._obj.value = self.stream_handle
+                return 0
             if name == "cuStreamEndCapture":
                 self.graph_n += 1
                 self.calls.append(name)
                 a[1]._obj.value = 0x300 + self.graph_n
                 return 0
             if name == "cuGraphInstantiateWithFlags":
+                self.calls.append(name)
                 self.instantiated_from = a[1].value
+                self.exec_handle = 0x501
+                a[0]._obj.value = self.exec_handle
+                return 0
             if name == "cuGraphExecUpdate_v2":
+                self.updated_exec = a[0].value
                 self.updated_with = a[1].value
                 self.calls.append(name)
                 a[2][:4] = struct.pack("<i", self.update_res)
                 return 0
+            if name == "cuGraphLaunch":
+                self.launches.append((a[0].value, a[1].value))
             return super().raw(name, *a)
 
     cu = GraphUpdateCU(update_res=0)
@@ -1108,9 +1124,11 @@ def cuda_cleanup_and_mismatch_cases():
     g.d2h = lambda p, n: struct.pack(f"<{n // 4}I", *([next(reads)] * (n // 4)))
     must("exec update + relaunch ok" in m.check_graph(g) and len(g.freed) == 2, g.freed)
     must(cu.instantiated_from == 0x301 and cu.updated_with == 0x302, (cu.instantiated_from, cu.updated_with))
-    must(cu.calls.count("cuGraphLaunch") == 6, cu.calls)
+    must(cu.updated_exec == cu.exec_handle == 0x501 and cu.stream_handle == 0x401, (cu.updated_exec, cu.exec_handle, cu.stream_handle))
+    must(cu.calls.count("cuGraphLaunch") == 6 and len(cu.launches) == 6, (cu.calls, cu.launches))
     update_idx = cu.calls.index("cuGraphExecUpdate_v2")
     must("cuGraphLaunch" in cu.calls[update_idx + 1:], cu.calls)
+    must(cu.launches[-1] == (cu.exec_handle, cu.stream_handle), cu.launches)
 
     cu = GraphUpdateCU(update_res=0)
     g = FakeG(cu)
