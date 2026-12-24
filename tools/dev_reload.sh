@@ -43,6 +43,41 @@ STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
 [ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
 
+# Serialize concurrent reloads so two runs cannot race teardown, rollback, or module loads.
+LOCK_FILE=${NV_RS_DEV_RELOAD_LOCK:-/run/nv-rs-dev-reload.lock}
+if command -v flock >/dev/null 2>&1; then
+    if [ -L "$LOCK_FILE" ]; then
+        echo "refusing: reload lock $LOCK_FILE is a symlink" >&2
+        exit 1
+    fi
+    if [ ! -e "$LOCK_FILE" ]; then
+        LOCK_DIR=$(dirname "$LOCK_FILE")
+        if [ -w "$LOCK_DIR" ]; then
+            (umask 022; set -C; : > "$LOCK_FILE") 2>/dev/null || [ -e "$LOCK_FILE" ] || {
+                echo "cannot create reload lock $LOCK_FILE; no reload attempted" >&2
+                exit 1
+            }
+        else
+            sudo sh -c 'umask 022; set -C; [ -e "$1" ] || : > "$1"' _ "$LOCK_FILE" 2>/dev/null || [ -e "$LOCK_FILE" ] || {
+                echo "cannot create reload lock $LOCK_FILE; no reload attempted" >&2
+                exit 1
+            }
+        fi
+    fi
+    if [ -L "$LOCK_FILE" ] || [ ! -f "$LOCK_FILE" ]; then
+        echo "refusing: reload lock $LOCK_FILE is not a regular file" >&2
+        exit 1
+    fi
+    exec 9<"$LOCK_FILE" || {
+        echo "cannot open reload lock $LOCK_FILE; no reload attempted" >&2
+        exit 1
+    }
+    if ! flock -n 9; then
+        echo "refusing: another dev_reload.sh is already running ($LOCK_FILE)" >&2
+        exit 2
+    fi
+fi
+
 bridge_ko() {
     # install.sh copies every module flat into its install directory; a source tree builds
     # each bridge in its own subdirectory.
@@ -56,18 +91,35 @@ bridge_ko() {
     esac
 }
 
-# A bridge removed before a later unload is refused goes back next to the old core, so it must
-# come from a file of the loaded generation: the rebuilt one may not link against the old core.
-# Prints the first candidate whose srcversion matches the loaded module, or nothing.
-loaded_bridge_ko() {
-    want=$(cat "/sys/module/$1/srcversion" 2>/dev/null) || return 0
+# A module removed before a later unload is refused goes back next to the old core/modeset,
+# so it must come from a file of the loaded generation: a rebuilt copy may not match the
+# loaded ABI. Searches the installed/DKMS path (modinfo -n) and the supplied build path,
+# copies the matching file into the per-run staging directory, and re-verifies srcversion on
+# the private copy so a concurrent rebuild cannot invalidate the rollback file.
+snapshot_loaded_ko() {
+    mod=$1
+    fallback=$2
+    dest_dir=$3
+    want=$(cat "/sys/module/$mod/srcversion" 2>/dev/null) || return 0
     [ -n "$want" ] || return 0
-    for f in "$(modinfo -n "$1" 2>/dev/null)" "$(bridge_ko "$1")"; do
-        if [ -f "$f" ] && [ "$(modinfo -F srcversion "$f" 2>/dev/null)" = "$want" ]; then
-            echo "$f"
+    for src in "$(modinfo -n "$mod" 2>/dev/null)" "$fallback"; do
+        [ -f "$src" ] || continue
+        [ "$(modinfo -F srcversion "$src" 2>/dev/null)" = "$want" ] || continue
+        dest="$dest_dir/$(basename "$src")"
+        if cp "$src" "$dest" 2>/dev/null &&
+           [ "$(modinfo -F srcversion "$dest" 2>/dev/null)" = "$want" ]; then
+            echo "$dest"
             return 0
         fi
+        rm -f "$dest"
     done
+}
+
+stage_new_ko() {
+    if ! cp "$1" "$2"; then
+        echo "cannot snapshot $1 before reload; no reload attempted" >&2
+        exit 1
+    fi
 }
 
 RELOAD_MODESET=0
@@ -123,8 +175,6 @@ fi
 # A module stacked on a bridge (for example a stock nvidia-uvm) would make its rmmod fail
 # after teardown has started, so refuse before anything is touched.
 BRIDGES=
-UVM_BRIDGE_OLD=
-MODESET_BRIDGE_OLD=
 for b in nvidia_rs_uvm_bridge nvidia_rs_modeset_bridge; do
     [ -e "/sys/module/$b" ] || continue
     [ -f "$(bridge_ko "$b")" ] || { echo "missing $(bridge_ko "$b") (needed to reload loaded $b)"; exit 2; }
@@ -133,10 +183,6 @@ for b in nvidia_rs_uvm_bridge nvidia_rs_modeset_bridge; do
         [ -e "$h" ] && users="$users ${h##*/}"
     done
     [ -z "$users" ] || { echo "refusing: $b is in use by:$users (unload those first)"; exit 2; }
-    case "$b" in
-    nvidia_rs_uvm_bridge) UVM_BRIDGE_OLD=$(loaded_bridge_ko "$b") ;;
-    nvidia_rs_modeset_bridge) MODESET_BRIDGE_OLD=$(loaded_bridge_ko "$b") ;;
-    esac
     BRIDGES="$BRIDGES $b"
 done
 # Any other module on the core (for example nvidia_rs_peermem) is not reloaded here and would
@@ -151,13 +197,30 @@ for h in /sys/module/nvidia_rs/holders/*; do
 done
 [ -z "$users" ] || { echo "refusing: nvidia_rs is in use by:$users (unload those first)"; exit 2; }
 
-# Puts back the bridges this run removed, from files of the loaded generation, while the old
-# core is still in. A bridge without such a file is reported instead of loading the rebuilt one.
+STAGE_DIR=
+REPORT_REMOVED_BRIDGES_ON_EXIT=0
+RESTORE_PERSIST_ON_EXIT=0
+on_exit() {
+    exit_rc=$?
+    trap - 0
+    if [ "$REPORT_REMOVED_BRIDGES_ON_EXIT" -ne 0 ]; then
+        report_removed_bridges
+    fi
+    if [ "$RESTORE_PERSIST_ON_EXIT" -ne 0 ]; then
+        restore_persistence || { [ "$exit_rc" -ne 0 ] || exit_rc=1; }
+    fi
+    [ -z "$STAGE_DIR" ] || rm -rf "$STAGE_DIR"
+    exit "$exit_rc"
+}
+
+# Puts back the bridges this run removed, from snapshotted files of the loaded generation,
+# while the old core is still in. A bridge without such a file is reported instead of
+# loading the rebuilt one.
 restore_removed_bridges() {
     for r in $REMOVED_BRIDGES; do
         case "$r" in
-        nvidia_rs_uvm_bridge) f=$UVM_BRIDGE_OLD ;;
-        *) f=$MODESET_BRIDGE_OLD ;;
+        nvidia_rs_uvm_bridge) f=$UVM_BRIDGE_OLD_SNAP ;;
+        *) f=$MODESET_BRIDGE_OLD_SNAP ;;
         esac
         if [ -z "$f" ]; then
             echo "$r was unloaded and no module file matches the loaded build; load it again by hand" >&2
@@ -177,6 +240,47 @@ report_removed_bridges() {
 
 sh tools/dev_health.sh pre || { echo "health check failed: no reload attempted"; exit 1; }
 
+# Snapshot all replacement and loaded-generation rollback modules into a private per-run
+# directory before stopping services or unloading anything, so a concurrent rebuild cannot
+# mix mismatched modeset/DRM builds or overwrite rollback copies mid-reload.
+STAGE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/nv-rs-dev-reload.XXXXXX") || {
+    echo "cannot create staging directory; no reload attempted" >&2
+    exit 1
+}
+trap on_exit 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir -p "$STAGE_DIR/new" "$STAGE_DIR/old" || {
+    echo "cannot prepare staging directory; no reload attempted" >&2
+    exit 1
+}
+KO_SNAP="$STAGE_DIR/new/$(basename "$KO")"
+stage_new_ko "$KO" "$KO_SNAP"
+MODESET_SNAP=
+DRM_SNAP=
+DRM_OLD_SNAP=
+UVM_BRIDGE_OLD_SNAP=
+MODESET_BRIDGE_OLD_SNAP=
+if [ "$RELOAD_MODESET" -ne 0 ]; then
+    MODESET_SNAP="$STAGE_DIR/new/nvidia_rs_modeset.ko"
+    stage_new_ko "$MODESET_KO" "$MODESET_SNAP"
+fi
+if [ "$RELOAD_DRM" -ne 0 ]; then
+    DRM_SNAP="$STAGE_DIR/new/nvidia_rs_drm.ko"
+    stage_new_ko "$DRM_KO" "$DRM_SNAP"
+    DRM_OLD_SNAP=$(snapshot_loaded_ko nvidia_rs_drm "$DRM_KO" "$STAGE_DIR/old")
+fi
+for b in $BRIDGES; do
+    stage_new_ko "$(bridge_ko "$b")" "$STAGE_DIR/new/$b.ko"
+    case "$b" in
+    nvidia_rs_uvm_bridge)
+        UVM_BRIDGE_OLD_SNAP=$(snapshot_loaded_ko "$b" "$(bridge_ko "$b")" "$STAGE_DIR/old") ;;
+    nvidia_rs_modeset_bridge)
+        MODESET_BRIDGE_OLD_SNAP=$(snapshot_loaded_ko "$b" "$(bridge_ko "$b")" "$STAGE_DIR/old") ;;
+    esac
+done
+
 holders() {
     for p in /proc/[0-9]*; do
         if sudo ls -l "$p/fd" 2>/dev/null | grep -Eq 'nvidia-rs|/dev/nvidia(ctl|[0-9]|-uvm|-modeset)'; then
@@ -187,7 +291,7 @@ holders() {
 
 rmmod_wait() {
     mod="$1"
-    sudo rmmod "$mod" &
+    sudo rmmod "$mod" 9<&- &
     RMMOD=$!
     i=0
     while kill -0 "$RMMOD" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
@@ -296,7 +400,7 @@ if [ -e /sys/module/nvidia_rs ]; then
         restore_persistence || :
         exit 1
     fi
-    trap report_removed_bridges 0
+    REPORT_REMOVED_BRIDGES_ON_EXIT=1
     for b in $BRIDGES; do
         rmmod_rc=0
         rmmod_wait "$b" || rmmod_rc=$?
@@ -328,8 +432,12 @@ if [ -e /sys/module/nvidia_rs ]; then
         if [ "$rmmod_rc" -ne 0 ]; then
             [ "$rmmod_rc" -ne 124 ] || exit 1
             if [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
-                # shellcheck disable=SC2086
-                sudo insmod "$DRM_KO" $DRM_ARGS || echo "failed to restore $DRM_KO after nvidia_rs_modeset rmmod failure" >&2
+                if [ -z "$DRM_OLD_SNAP" ]; then
+                    echo "nvidia_rs_drm was unloaded and no module file matches the loaded build; load it again by hand" >&2
+                else
+                    # shellcheck disable=SC2086
+                    sudo insmod "$DRM_OLD_SNAP" $DRM_ARGS || echo "failed to restore nvidia_rs_drm from $DRM_OLD_SNAP after nvidia_rs_modeset rmmod failure" >&2
+                fi
             fi
             restore_removed_bridges
             [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
@@ -340,7 +448,7 @@ if [ -e /sys/module/nvidia_rs ]; then
     # Every PCI domain, not only 0000.
     for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
         [ -e "$d" ] || continue
-        echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null &
+        ( echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null ) 9<&- &
         UNBIND=$!
         i=0
         while kill -0 "$UNBIND" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
@@ -366,22 +474,15 @@ if [ -e /sys/module/nvidia_rs ]; then
     fi
 fi
 
-sudo insmod "$KO" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+sudo insmod "$KO_SNAP" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
 # Once the replacement core is loaded, every later exit restores the original
 # persistence-service intent, even if display, alias or health checks fail.
-restore_persistence_on_exit() {
-    reload_rc=$?
-    trap - 0
-    report_removed_bridges
-    restore_persistence || { [ "$reload_rc" -ne 0 ] || reload_rc=1; }
-    exit "$reload_rc"
-}
-trap restore_persistence_on_exit 0
+RESTORE_PERSIST_ON_EXIT=1
 # A bridge is optional: if one fails to load, still bring back the display modules and aliases,
 # then report the failure.
 BRIDGE_FAILED=
 for b in $BRIDGES; do
-    sudo insmod "$(bridge_ko "$b")" || {
+    sudo insmod "$STAGE_DIR/new/$b.ko" || {
         echo "insmod $(bridge_ko "$b") failed"
         sudo journalctl -k --no-pager --since "$STAMP" | tail -30
         BRIDGE_FAILED="$BRIDGE_FAILED $b"
@@ -390,11 +491,11 @@ done
 REMOVED_BRIDGES=$BRIDGE_FAILED
 if [ "$RELOAD_MODESET" -ne 0 ]; then
     # shellcheck disable=SC2086
-    sudo insmod "$MODESET_KO" $MODESET_ARGS || { echo "insmod $MODESET_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+    sudo insmod "$MODESET_SNAP" $MODESET_ARGS || { echo "insmod $MODESET_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
 fi
 if [ "$RELOAD_DRM" -ne 0 ]; then
     # shellcheck disable=SC2086
-    sudo insmod "$DRM_KO" $DRM_ARGS || { echo "insmod $DRM_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+    sudo insmod "$DRM_SNAP" $DRM_ARGS || { echo "insmod $DRM_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
 fi
 UDEV_FAILED=0
 if ! sudo udevadm settle; then
@@ -413,7 +514,8 @@ else
 fi
 # Restore before probing; a failed/timed-out probe must not reopen GPU nodes.
 restore_persistence || exit 1
-trap - 0
+REPORT_REMOVED_BRIDGES_ON_EXIT=0
+RESTORE_PERSIST_ON_EXIT=0
 [ -z "$BRIDGE_FAILED" ] || { echo "reloaded without:$BRIDGE_FAILED (load them again by hand)" >&2; exit 1; }
 [ "$UDEV_FAILED" -eq 0 ] || exit 3
 sh tools/dev_health.sh post
