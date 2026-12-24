@@ -65,11 +65,20 @@ class CcHelperTests(unittest.TestCase):
     def test_run_probe_forwards_args_and_returns_completed_process(self) -> None:
         completed = subprocess.CompletedProcess(["/tmp/probe"], 0, stdout="ok\n")
         with mock.patch.object(subprocess, "run", return_value=completed) as run_mock:
-            result = run_probe(Path("/tmp/probe"), "demo_case", cwd="/tmp", timeout=30, capture_output=True, text=True)
+            result = run_probe(
+                Path("/tmp/probe"),
+                "demo_case",
+                cwd="/tmp",
+                input="payload",
+                timeout=30,
+                capture_output=True,
+                text=True,
+            )
         self.assertIs(result, completed)
         run_mock.assert_called_once_with(
             ["/tmp/probe"],
             cwd="/tmp",
+            input="payload",
             check=True,
             timeout=30,
             capture_output=True,

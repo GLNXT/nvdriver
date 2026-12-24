@@ -29,6 +29,7 @@ def run_probe(
     case_name: str,
     *,
     cwd: str | os.PathLike[str] | None = None,
+    input: bytes | str | None = None,
     timeout: float = 15,
     capture_output: bool = False,
     text: bool = False,
@@ -38,6 +39,7 @@ def run_probe(
         return subprocess.run(
             [os.fspath(probe)],
             cwd=cwd,
+            input=input,
             check=True,
             timeout=timeout,
             capture_output=capture_output,
