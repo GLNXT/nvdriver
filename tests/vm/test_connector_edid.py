@@ -53,11 +53,14 @@ static u32 length = 2 * EDID_BLOCK_BYTES;
 #define kfree free
 static int get_edid(void *dev, u32 id, u8 *buf, u32 capacity, u32 *len)
 {
+    memset(buf, 0, capacity);
     *len = length;
     buf[0] = marker;
     buf[EDID_EXTENSION_COUNT] = 1;
-    buf[EDID_BLOCK_BYTES] = CTA_TAG;
-    buf[CTA_FLAGS] = audio_edid ? CTA_BASIC_AUDIO : 0;
+    if (length >= 2 * EDID_BLOCK_BYTES) {
+        buf[EDID_BLOCK_BYTES] = CTA_TAG;
+        buf[CTA_FLAGS] = audio_edid ? CTA_BASIC_AUDIO : 0;
+    }
     return read_error;
 }
 static struct { int (*get_edid)(void *, u32, u8 *, u32, u32 *); } nv_kms = { get_edid };
@@ -72,8 +75,7 @@ static bool drm_detect_monitor_audio(const struct edid *edid)
 
 static int update_edid_blob(struct drm_connector *c, const u8 *bytes, size_t size)
 {
-    if (size > sizeof(c->edid_bytes))
-        size = sizeof(c->edid_bytes);
+    assert(size <= sizeof(c->edid_bytes));
     if (c->edid_size != size || (size > 0 && memcmp(c->edid_bytes, bytes, size) != 0)) {
         memset(c->edid_bytes, 0, sizeof(c->edid_bytes));
         if (size > 0)
@@ -101,9 +103,10 @@ static const struct drm_edid *drm_edid_read_custom(struct drm_connector *c,
         return NULL;
     edid.size = EDID_BLOCK_BYTES;
     ext_count = edid.bytes[EDID_EXTENSION_COUNT];
-    for (blk = 1; blk <= ext_count && (blk + 1) * EDID_BLOCK_BYTES <= sizeof(edid.bytes); blk++) {
+    assert((1U + ext_count) * EDID_BLOCK_BYTES <= sizeof(edid.bytes));
+    for (blk = 1; blk <= ext_count; blk++) {
         if (read_block(ctx, edid.bytes + blk * EDID_BLOCK_BYTES, blk, EDID_BLOCK_BYTES))
-            break;
+            return NULL;
         edid.size = (blk + 1) * EDID_BLOCK_BYTES;
     }
     return &edid;
@@ -141,7 +144,7 @@ static void check(struct drm_connector *c, int modes, int blob_marker, int updat
     preferred_fallback = 0;
     assert(nv_rs_conn_get_modes(c) == modes);
     assert((c->edid_size ? c->edid_bytes[0] : 0) == blob_marker);
-    if (c->edid_size >= 2 * EDID_BLOCK_BYTES)
+    if (c->edid_size >= 2 * EDID_BLOCK_BYTES && length >= 2 * EDID_BLOCK_BYTES)
         assert((c->edid_bytes[CTA_FLAGS] & CTA_BASIC_AUDIO) == (audio_edid ? CTA_BASIC_AUDIO : 0));
     assert(c->blob_updates == updates);
     assert(preferred_fallback == fallback);
@@ -167,16 +170,24 @@ int main(void)
     check(c, 3, 43, 4, 0, false);
     audio_edid = true;
     check(c, 3, 43, 5, 0, true);
-    read_error = -EIO;
-    check(c, 2, 0, 6, 1, false);
-    /* Repeating a failed probe while the blob is already cleared does not bump updates. */
-    check(c, 2, 0, 6, 1, false);
-    read_error = 0;
-    length = EDID_BLOCK_BYTES; /* The advertised CTA extension is outside the reported length. */
-    check(c, 3, 43, 7, 0, false);
+    /* Advertised CTA extension outside the reported length: drm_edid_read_custom fails
+     * block 1 with -ENODATA and returns NULL (clearing the blob and falling back); the
+     * legacy path receives a zero-filled block 1 and clears edid_has_audio via edid_len. */
+    length = EDID_BLOCK_BYTES;
 #ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
-    assert(c->edid_size == EDID_BLOCK_BYTES);
+    check(c, 2, 0, 6, 1, false);
+    assert(c->edid_size == 0);
+#else
+    check(c, 3, 43, 6, 0, false);
+    assert(c->edid_bytes[CTA_FLAGS] == 0);
 #endif
+    length = 2 * EDID_BLOCK_BYTES;
+    check(c, 3, 43, 7, 0, true);
+    read_error = -EIO;
+    check(c, 2, 0, 8, 1, false);
+    /* Repeating a failed probe while the blob is already cleared does not bump updates. */
+    check(c, 2, 0, 8, 1, false);
+    read_error = 0;
     length = 64;
     check(c, 2, 0, 8, 1, false);
     length = 2 * EDID_BLOCK_BYTES;
