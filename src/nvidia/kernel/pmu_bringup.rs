@@ -2867,6 +2867,8 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
         loaded: &gr_bringup::Loaded<'_>,
         reload: &mut gr_bringup::GrReloadState<'_>,
     ) {
+        #[cfg(nv_rs_edu_guest)]
+        let _ = reload;
         if self.steps & STEP_FILLS == 0 {
             return;
         }
