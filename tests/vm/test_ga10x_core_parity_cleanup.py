@@ -1103,6 +1103,8 @@ def cuda_cleanup_and_mismatch_cases():
             self.updated_exec = None
             self.updated_with = None
             self.launches = []
+            self.synced_streams = []
+            self.destroyed_streams = []
 
         def has(self, name):
             return name == "cuGraphExecUpdate_v2"
@@ -1132,12 +1134,20 @@ def cuda_cleanup_and_mismatch_cases():
                 return 0
             if name == "cuGraphLaunch":
                 self.launches.append((a[0].value, a[1].value))
+            if name == "cuStreamSynchronize":
+                self.synced_streams.append(a[0].value)
+            if name == "cuStreamDestroy_v2":
+                self.destroyed_streams.append(a[0].value)
             return super().raw(name, *a)
 
-    cu = GraphUpdateCU(update_res=0)
-    g = FakeG(cu)
-    reads = iter([5, 5, 1])
-    g.d2h = lambda p, n: struct.pack(f"<{n // 4}I", *([next(reads)] * (n // 4)))
+    def make_graph_case(update_res, read_values):
+        cu = GraphUpdateCU(update_res=update_res)
+        g = FakeG(cu)
+        reads = iter(read_values)
+        g.d2h = lambda p, n: struct.pack(f"<{n // 4}I", *([next(reads)] * (n // 4)))
+        return cu, g
+
+    cu, g = make_graph_case(0, [5, 5, 1])
     must("exec update + relaunch ok" in m.check_graph(g) and len(g.freed) == 2, g.freed)
     must(cu.instantiated_from == 0x301 and cu.updated_with == 0x302, (cu.instantiated_from, cu.updated_with))
     must(cu.updated_exec == cu.exec_handle == 0x501 and cu.stream_handle == 0x401, (cu.updated_exec, cu.exec_handle, cu.stream_handle))
@@ -1145,17 +1155,14 @@ def cuda_cleanup_and_mismatch_cases():
     update_idx = cu.calls.index("cuGraphExecUpdate_v2")
     must("cuGraphLaunch" in cu.calls[update_idx + 1:], cu.calls)
     must(cu.launches[-1] == (cu.exec_handle, cu.stream_handle), cu.launches)
+    must(cu.synced_streams and all(s == cu.stream_handle for s in cu.synced_streams), cu.synced_streams)
+    must(cu.destroyed_streams == [cu.stream_handle], cu.destroyed_streams)
 
-    cu = GraphUpdateCU(update_res=0)
-    g = FakeG(cu)
-    reads = iter([5, 5, 9])
-    g.d2h = lambda p, n: struct.pack(f"<{n // 4}I", *([next(reads)] * (n // 4)))
+    cu, g = make_graph_case(0, [5, 5, 9])
     expect(m.check_graph, g, "graph update relaunch wrong")
     must(len(g.freed) == 2 and "cuGraphExecDestroy" in cu.calls, (g.freed, cu.calls))
 
-    cu = GraphUpdateCU(update_res=2)
-    g = FakeG(cu)
-    g.d2h = lambda p, n: (5).to_bytes(4, "little") * (n // 4)
+    cu, g = make_graph_case(2, [5, 5])
     expect(m.check_graph, g, "updateResult=2")
     must(len(g.freed) == 2 and "cuGraphExecDestroy" in cu.calls, (g.freed, cu.calls))
 
@@ -1190,13 +1197,20 @@ def cuda_cleanup_and_mismatch_cases():
                 return 0
             return super().raw(name, *a)
 
-    cu = IpcParentCU({"cuIpcGetEventHandle": 1})
-    g = FakeG(cu)
-    expect(m.check_ipc, g, "cuIpcGetEventHandle")
-    must("cuEventDestroy_v2" in cu.calls and len(g.freed) == 1, (cu.calls, g.freed))
-
     orig_run_child = m.run_child
     try:
+        child_calls = []
+
+        def forbid_run_child(a, timeout=120):
+            child_calls.append((a, timeout))
+            raise AssertionError("run_child must not be invoked when handle export fails")
+
+        m.run_child = forbid_run_child
+        cu = IpcParentCU({"cuIpcGetEventHandle": 1})
+        g = FakeG(cu)
+        expect(m.check_ipc, g, "cuIpcGetEventHandle")
+        must(not child_calls and "cuEventDestroy_v2" in cu.calls and len(g.freed) == 1, (child_calls, cu.calls, g.freed))
+
         cu = IpcParentCU()
         g = FakeG(cu)
         m.run_child = lambda a, timeout=120: subprocess.CompletedProcess([], 1, "", "child: INCONCLUSIVE")
