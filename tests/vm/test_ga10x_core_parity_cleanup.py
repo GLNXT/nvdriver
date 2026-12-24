@@ -835,6 +835,338 @@ def verdict_cases():
     must(rc == 1 and "GA10X_CORE_PARITY_FAIL" in out.getvalue() and "GA10X_CORE_PARITY_PASS" not in out.getvalue(), (rc, out.getvalue()))
 
 
+def child_main_cases():
+    import argparse
+    import contextlib
+    import io
+    import struct
+    from unittest.mock import patch
+
+    def make_child_gpu(cu, *, d2h_fn=None, close_fails=False):
+        class ChildGpu(FakeG):
+            def __init__(self):
+                super().__init__(cu)
+                self.ctx = ctypes.c_void_p(0xCAFE)
+                self.closed = False
+                self.launched = []
+
+            def launch(self, name, *a):
+                self.launched.append(name)
+
+            def d2h(self, p, n):
+                if d2h_fn is not None:
+                    return d2h_fn(p, n)
+                return super().d2h(p, n)
+
+            def close(self):
+                self.closed = True
+                if close_fails:
+                    raise RuntimeError("close boom")
+
+        return ChildGpu()
+
+    # vec-add child: healthy run prints VEC_ADD_CHILD_OK and closes GPU; failing close surfaces;
+    # failing vec_add preserves original error even if close also fails.
+    g = make_child_gpu(FakeCU())
+    out = io.StringIO()
+    with patch.object(m, "Gpu", return_value=g), patch.object(m, "vec_add_check", return_value="ok"), \
+         contextlib.redirect_stdout(out):
+        m.child_main(argparse.Namespace(mode="vec-add"))
+    must("VEC_ADD_CHILD_OK" in out.getvalue() and g.closed, (out.getvalue(), g.closed))
+
+    g = make_child_gpu(FakeCU(), close_fails=True)
+    out = io.StringIO()
+    with patch.object(m, "Gpu", return_value=g), patch.object(m, "vec_add_check", return_value="ok"), \
+         contextlib.redirect_stdout(out):
+        try:
+            m.child_main(argparse.Namespace(mode="vec-add"))
+        except RuntimeError as e:
+            must("close boom" in str(e) and "VEC_ADD_CHILD_OK" not in out.getvalue(), (e, out.getvalue()))
+        else:
+            raise AssertionError("vec-add close failure was ignored")
+
+    g = make_child_gpu(FakeCU(), close_fails=True)
+    with patch.object(m, "Gpu", return_value=g), \
+         patch.object(m, "vec_add_check", side_effect=RuntimeError("vec mismatch")):
+        try:
+            m.child_main(argparse.Namespace(mode="vec-add"))
+        except RuntimeError as e:
+            must("vec mismatch" in str(e) and g.closed, (e, g.closed))
+        else:
+            raise AssertionError("vec-add error swallowed")
+
+    # rc-fault child: rc=700 prints RC_FAULT_700 and destroys faulted ctx; rc!=700 exits 3.
+    cu = FakeCU({"cuCtxSynchronize": m.CUDA_ERROR_ILLEGAL_ADDRESS})
+    g = make_child_gpu(cu)
+    out = io.StringIO()
+    with patch.object(m, "Gpu", return_value=g), patch.object(m, "vec_add_check", return_value="ok"), \
+         contextlib.redirect_stdout(out):
+        m.child_main(argparse.Namespace(mode="rc-fault"))
+    must("RC_FAULT_700" in out.getvalue() and "bad_write" in g.launched and "cuCtxDestroy_v2" in cu.calls,
+         (out.getvalue(), g.launched, cu.calls))
+
+    cu = FakeCU({"cuCtxSynchronize": 0})
+    g = make_child_gpu(cu)
+    out = io.StringIO()
+    with patch.object(m, "Gpu", return_value=g), patch.object(m, "vec_add_check", return_value="ok"), \
+         contextlib.redirect_stdout(out):
+        try:
+            m.child_main(argparse.Namespace(mode="rc-fault"))
+        except SystemExit as e:
+            must(e.code == 3 and "RC_FAULT_700" not in out.getvalue(), (e.code, out.getvalue()))
+        else:
+            raise AssertionError("rc-fault child accepted rc=0")
+
+    # ipc child: helper with fake lib.cuIpcOpen* argtypes support
+    class IpcChildCU(FakeCU):
+        class _Fn:
+            argtypes = None
+
+        class _Lib:
+            def __init__(self):
+                self.cuIpcOpenMemHandle_v2 = IpcChildCU._Fn()
+                self.cuIpcOpenEventHandle = IpcChildCU._Fn()
+
+        def __init__(self, fail=(), query_rc=600):
+            super().__init__(fail)
+            self.lib = self._Lib()
+            self.query_rc = query_rc
+
+        def raw(self, name, *a):
+            self.calls.append(name)
+            if name == "cuIpcOpenMemHandle_v2" and name not in self.fail:
+                a[0]._obj.value = 0x5000
+                return 0
+            if name == "cuIpcOpenEventHandle" and name not in self.fail:
+                a[0]._obj.value = 0x6000
+                return 0
+            if name == "cuEventQuery":
+                return self.query_rc
+            return self.fail.get(name, 0)
+
+    ipc_args = argparse.Namespace(mode="ipc", mem_handle="aa" * 64, evt_handle="bb" * 64)
+    good_buf = lambda p, n: struct.pack(f"<{n // 4}I", *[i * 7 + 3 + m.IPC_PRE_INCS for i in range(n // 4)])
+    stale_buf = lambda p, n: struct.pack(f"<{n // 4}I", *[i * 7 + 3 for i in range(n // 4)])
+
+    # happy path: query returns 600 (pending), wait orders buffer, launches inc_u32, cleans up
+    cu = IpcChildCU(query_rc=600)
+    g = make_child_gpu(cu, d2h_fn=good_buf)
+    out = io.StringIO()
+    with patch.object(m, "Gpu", return_value=g), contextlib.redirect_stdout(out):
+        m.child_main(ipc_args)
+    must("IPC_CHILD_OK" in out.getvalue() and "inc_u32" in g.launched and g.closed
+         and "cuEventSynchronize" in cu.calls and "cuEventDestroy_v2" in cu.calls
+         and "cuIpcCloseMemHandle" in cu.calls, (out.getvalue(), g.launched, cu.calls))
+
+    # query returns 0 (already completed before wait) -> INCONCLUSIVE + full cleanup
+    cu = IpcChildCU(query_rc=0)
+    g = make_child_gpu(cu, d2h_fn=good_buf)
+    with patch.object(m, "Gpu", return_value=g):
+        try:
+            m.child_main(ipc_args)
+        except RuntimeError as e:
+            must("INCONCLUSIVE" in str(e) and g.closed and "cuEventDestroy_v2" in cu.calls
+                 and "cuIpcCloseMemHandle" in cu.calls, (e, cu.calls))
+        else:
+            raise AssertionError("completed IPC event accepted")
+
+    # unexpected cuEventQuery error -> CudaError + cleanup
+    cu = IpcChildCU(query_rc=1)
+    g = make_child_gpu(cu, d2h_fn=good_buf)
+    with patch.object(m, "Gpu", return_value=g):
+        try:
+            m.child_main(ipc_args)
+        except m.CudaError as e:
+            must(e.rc == 1 and g.closed and "cuEventDestroy_v2" in cu.calls
+                 and "cuIpcCloseMemHandle" in cu.calls, (e, cu.calls))
+        else:
+            raise AssertionError("unexpected cuEventQuery error ignored")
+
+    # stale buffer read (ordering broken) -> RuntimeError + cleanup
+    cu = IpcChildCU(query_rc=600)
+    g = make_child_gpu(cu, d2h_fn=stale_buf)
+    with patch.object(m, "Gpu", return_value=g):
+        try:
+            m.child_main(ipc_args)
+        except RuntimeError as e:
+            must("did not order" in str(e) and g.closed and "cuEventDestroy_v2" in cu.calls
+                 and "cuIpcCloseMemHandle" in cu.calls, (e, cu.calls))
+        else:
+            raise AssertionError("stale IPC buffer accepted")
+
+    # cuIpcOpenEventHandle fails -> closes opened mem handle without destroying unopened event
+    cu = IpcChildCU(fail={"cuIpcOpenEventHandle": 1})
+    g = make_child_gpu(cu, d2h_fn=good_buf)
+    with patch.object(m, "Gpu", return_value=g):
+        try:
+            m.child_main(ipc_args)
+        except m.CudaError:
+            must(g.closed and "cuIpcCloseMemHandle" in cu.calls and "cuEventDestroy_v2" not in cu.calls, cu.calls)
+        else:
+            raise AssertionError("failed cuIpcOpenEventHandle passed")
+
+    # cleanup error after body succeeded must fail without printing IPC_CHILD_OK
+    cu = IpcChildCU(fail={"cuIpcCloseMemHandle": 1}, query_rc=600)
+    g = make_child_gpu(cu, d2h_fn=good_buf)
+    out = io.StringIO()
+    with patch.object(m, "Gpu", return_value=g), contextlib.redirect_stdout(out):
+        try:
+            m.child_main(ipc_args)
+        except RuntimeError as e:
+            must("cleanup failed" in str(e) and "IPC_CHILD_OK" not in out.getvalue(), (e, out.getvalue()))
+        else:
+            raise AssertionError("IPC child cleanup failure ignored")
+
+
+def cuda_cleanup_and_mismatch_cases():
+    import struct
+    import subprocess
+
+    # check_streams_pinned: failing final cuStreamCreate must free all prior resources and
+    # must NOT call cuStreamSynchronize/cuStreamDestroy_v2 on a NULL final stream handle.
+    class StreamFailCU(FakeCU):
+        def __init__(self, fail_stream_at=None, zero_host=False):
+            super().__init__()
+            self.fail_stream_at = fail_stream_at
+            self.zero_host = zero_host
+            self.stream_n = 0
+            self.host_bufs = []
+            self.null_stream_calls = []
+
+        def raw(self, name, *a):
+            self.calls.append(name)
+            if name == "cuStreamCreate":
+                self.stream_n += 1
+                if self.fail_stream_at == self.stream_n:
+                    return 1
+                a[0]._obj.value = 0x100 + self.stream_n
+                return 0
+            if name == "cuEventCreate":
+                a[0]._obj.value = 0x200 + len(self.calls)
+                return 0
+            if name == "cuMemHostAlloc":
+                b = ctypes.create_string_buffer(a[1].value)
+                self.host_bufs.append(b)
+                a[0]._obj.value = ctypes.addressof(b)
+                return 0
+            if name in ("cuStreamSynchronize", "cuStreamDestroy_v2") and not a[0].value:
+                self.null_stream_calls.append(name)
+            return self.fail.get(name, 0)
+
+    cu = StreamFailCU(fail_stream_at=5)
+    g = FakeG(cu)
+    g.alloc = lambda n: (g.allocated.append(ctypes.c_uint64(0x1000 + len(g.allocated) * 0x10000)), g.allocated[-1])[1]
+    expect(m.check_streams_pinned, g, "cuStreamCreate")
+    must(not cu.null_stream_calls, f"NULL stream passed to cleanup: {cu.null_stream_calls}")
+    must(cu.calls.count("cuStreamDestroy_v2") == 4 and cu.calls.count("cuEventDestroy_v2") == 4
+         and cu.calls.count("cuMemFreeHost") == 9 and len(g.freed) == 5, (cu.calls, g.freed))
+
+    # check_streams_pinned: data mismatch (dst left zeroed) fails and cleans up all 5 streams + 9 host bufs
+    cu = StreamFailCU()
+    g = FakeG(cu)
+    g.alloc = lambda n: (g.allocated.append(ctypes.c_uint64(0x1000 + len(g.allocated) * 0x10000)), g.allocated[-1])[1]
+    expect(m.check_streams_pinned, g, "async D2H result mismatch")
+    must(cu.calls.count("cuStreamDestroy_v2") == 5 and cu.calls.count("cuEventDestroy_v2") == 4
+         and cu.calls.count("cuMemFreeHost") == 9 and len(g.freed) == 5, (cu.calls, g.freed))
+
+    # check_graph: failing cuStreamCreate must free buffers and not synchronize a NULL stream
+    cu = StreamFailCU(fail_stream_at=1)
+    g = FakeG(cu)
+    expect(m.check_graph, g, "cuStreamCreate")
+    must(not cu.null_stream_calls and len(g.freed) == 2, (cu.null_stream_calls, g.freed))
+
+    # check_graph: cuGraphExecUpdate_v2 success + non-zero updateResult failure + bad B readback
+    class GraphUpdateCU(FakeCU):
+        def __init__(self, update_res=0):
+            super().__init__()
+            self.update_res = update_res
+
+        def has(self, name):
+            return name == "cuGraphExecUpdate_v2"
+
+        def raw(self, name, *a):
+            if name == "cuGraphExecUpdate_v2":
+                self.calls.append(name)
+                a[2][:4] = struct.pack("<i", self.update_res)
+                return 0
+            return super().raw(name, *a)
+
+    cu = GraphUpdateCU(update_res=0)
+    g = FakeG(cu)
+    reads = iter([5, 5, 1])
+    g.d2h = lambda p, n: struct.pack(f"<{n // 4}I", *([next(reads)] * (n // 4)))
+    must("exec update + relaunch ok" in m.check_graph(g) and len(g.freed) == 2, g.freed)
+
+    cu = GraphUpdateCU(update_res=2)
+    g = FakeG(cu)
+    g.d2h = lambda p, n: (5).to_bytes(4, "little") * (n // 4)
+    expect(m.check_graph, g, "updateResult=2")
+    must(len(g.freed) == 2 and "cuGraphExecDestroy" in cu.calls, (g.freed, cu.calls))
+
+    # check_async_alloc: failure after cuMemAllocAsync frees async allocation + stream; wrong values fail + free host buf
+    class AsyncCU(StreamFailCU):
+        def has(self, name):
+            return name in ("cuMemAllocAsync", "cuMemFreeAsync")
+
+        def raw(self, name, *a):
+            if name == "cuMemAllocAsync":
+                self.calls.append(name)
+                a[0]._obj.value = 0x9000
+                return 0
+            return super().raw(name, *a)
+
+    cu = AsyncCU()
+    g = FakeG(cu, launch_fails=True)
+    expect(m.check_async_alloc, g, "launch boom")
+    must("cuMemFreeAsync" in cu.calls and "cuStreamDestroy_v2" in cu.calls, cu.calls)
+
+    cu = AsyncCU()
+    g = FakeG(cu)
+    expect(m.check_async_alloc, g, "cuMemAllocAsync buffer wrong")
+    must("cuMemFreeHost" in cu.calls and "cuStreamDestroy_v2" in cu.calls, cu.calls)
+
+    # check_ipc: failure on cuIpcGetEventHandle cleans up event + buf; INCONCLUSIVE and parent mismatch
+    class IpcParentCU(FakeCU):
+        def raw(self, name, *a):
+            if name == "cuEventCreate":
+                self.calls.append(name)
+                a[0]._obj.value = 0x7777
+                return 0
+            return super().raw(name, *a)
+
+    cu = IpcParentCU({"cuIpcGetEventHandle": 1})
+    g = FakeG(cu)
+    expect(m.check_ipc, g, "cuIpcGetEventHandle")
+    must("cuEventDestroy_v2" in cu.calls and len(g.freed) == 1, (cu.calls, g.freed))
+
+    orig_run_child = m.run_child
+    try:
+        cu = IpcParentCU()
+        g = FakeG(cu)
+        m.run_child = lambda a, timeout=120: subprocess.CompletedProcess([], 1, "", "child: INCONCLUSIVE")
+        expect(m.check_ipc, g, "IPC check INCONCLUSIVE")
+        must("cuEventDestroy_v2" in cu.calls and len(g.freed) == 1, (cu.calls, g.freed))
+
+        cu = IpcParentCU()
+        g = FakeG(cu)
+        g.d2h = lambda p, n: bytes(n)
+        m.run_child = lambda a, timeout=120: subprocess.CompletedProcess([], 0, "IPC_CHILD_OK", "")
+        expect(m.check_ipc, g, "parent did not observe")
+        must("cuEventDestroy_v2" in cu.calls and len(g.freed) == 1, (cu.calls, g.freed))
+    finally:
+        m.run_child = orig_run_child
+
+    # check_vec_add / check_fp64_int32_shfl / check_vmm: data mismatch fails and frees buffers
+    for fn, msg in ((m.check_vec_add, "vec_add mismatch"),
+                    (m.check_fp64_int32_shfl, "mix mismatch"),
+                    (m.check_vmm, "VMM mapped buffer")):
+        cu = FakeCU()
+        g = FakeG(cu)
+        g.d2h = lambda p, n: bytes(n)
+        expect(fn, g, msg)
+        must(sorted(g.freed) == sorted(g.allocated), (fn.__name__, g.allocated, g.freed))
+
+
 def main():
     for k in [k for k in os.environ if k.startswith("GA10X_")] + ["LC_ALL"]:
         os.environ.pop(k, None)  # the cases must not depend on the caller's environment
@@ -890,6 +1222,8 @@ def main():
     vm_guard_cases()
     unsupported_rows_cases()
     child_result_cases()
+    child_main_cases()
+    cuda_cleanup_and_mismatch_cases()
     hwmon_value_cases()
     verdict_cases()
     print("ga10x_core_parity cleanup: ok")
