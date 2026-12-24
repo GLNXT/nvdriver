@@ -1101,22 +1101,40 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         self.assertTrue(vfio.suites_passed([{"passed": True}, {"passed": True}]))
         self.assertFalse(vfio.suites_passed([{"passed": None}]))
 
-    def test_suite_summaries_ignore_deeply_nested_and_non_standard_nan_json(self) -> None:
-        depth = max(10_000, sys.getrecursionlimit() * 10)
-        deep = '{"passed":true,"a":' + "[" * depth + "1" + "]" * depth + "}"
-        with self.assertRaises(RecursionError):
-            vfio.strict_json_loads(deep)
-        text = "\n".join([
-            deep,
-            '{"passed": true, "elapsed_ms": NaN}',
-            '{"passed": true, "elapsed_ms": Infinity}',
-            '{"passed": true, "elapsed_ms": -Infinity}',
-            '{"passed": true, "elapsed_ms": 1e400}',
-            '{"passed": true, "elapsed_ms": -1e400}',
-            '{"passed": true, "elapsed_ms": 12.5}',
-        ]) + "\n"
-        got = vfio.parse_suite_summaries(text)
-        self.assertEqual(got, [{"passed": True, "elapsed_ms": 12.5}])
+    def test_suite_summaries_fail_closed_on_deeply_nested_malformed_and_nan_json(self) -> None:
+        bad_lines = [
+            ("ValueError", '{"passed": false, "elapsed_ms": NaN}'),
+            ("ValueError", '{"passed": true, "elapsed_ms": NaN}'),
+            ("ValueError", '{"passed": true, "elapsed_ms": Infinity}'),
+            ("ValueError", '{"passed": true, "elapsed_ms": -Infinity}'),
+            ("ValueError", '{"passed": true, "elapsed_ms": 1e400}'),
+            ("ValueError", '{"passed": true, "elapsed_ms": -1e400}'),
+            ("JSONDecodeError", '{"passed": false, broken}'),
+            ("truncated", '{"passed": false, "elapsed_ms": 1.0'),
+        ]
+        for expected_err, bad_line in bad_lines:
+            with self.subTest(bad_line=bad_line[:60]):
+                text = bad_line + '\n{"passed": true, "elapsed_ms": 12.5}\n'
+                got = vfio.parse_suite_summaries(text)
+                self.assertEqual(len(got), 2)
+                self.assertFalse(got[0]["passed"])
+                self.assertIn(expected_err, got[0]["parse_error"])
+                self.assertEqual(got[1], {"passed": True, "elapsed_ms": 12.5})
+                self.assertFalse(vfio.suites_passed(got))
+        # RecursionError from pathological nesting fails closed regardless of Python's C json depth limit.
+        with mock.patch.object(
+            vfio, "strict_json_loads", side_effect=[RecursionError("max depth"), {"passed": True}]
+        ):
+            got_rec = vfio.parse_suite_summaries('{"passed": true, "a": []}\n{"passed": true}\n')
+        self.assertEqual(len(got_rec), 2)
+        self.assertFalse(got_rec[0]["passed"])
+        self.assertIn("RecursionError", got_rec[0]["parse_error"])
+        self.assertFalse(vfio.suites_passed(got_rec))
+        # Non-suite malformed `{...}` noise is still ignored cleanly.
+        clean = '{not json}\n{"other": NaN}\n{"passed": true, "elapsed_ms": 12.5}\n'
+        got_clean = vfio.parse_suite_summaries(clean)
+        self.assertEqual(got_clean, [{"passed": True, "elapsed_ms": 12.5}])
+        self.assertTrue(vfio.suites_passed(got_clean))
 
     def test_publish_json_rejects_nan_and_infinity_without_leaving_temp_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:

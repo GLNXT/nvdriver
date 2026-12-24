@@ -397,14 +397,34 @@ class VfioParityDiffTests(unittest.TestCase):
             "float_one_skipped": 1.0,
             "ipc_unsupported": True,
             "nested": {"llama_skipped": "missing model", "ok_skipped": ""},
+            "group_skipped": {"inner_unsupported": True, "inner_ok_skipped": False},
+            "list_unsupported": [{"elem_skipped": True}],
         })
         log = suite_line + "\n" + tele
         res = _compare({"state": "passed", "passed": True}, log, {"state": "passed", "passed": True}, log)
         self.assertTrue(res["passed"])
         self.assertEqual(
             res["not_exercised"],
-            ["suite.coop_skipped", "suite.float_one_skipped", "suite.ipc_unsupported", "suite.nested.llama_skipped"],
+            [
+                "suite.coop_skipped",
+                "suite.float_one_skipped",
+                "suite.group_skipped",
+                "suite.group_skipped.inner_unsupported",
+                "suite.ipc_unsupported",
+                "suite.list_unsupported",
+                "suite.list_unsupported.elem_skipped",
+                "suite.nested.llama_skipped",
+            ],
         )
+        # Asymmetric stock-only and rust-only skip flags are unioned into not_exercised.
+        stock_asym = json.dumps({"passed": True, "stock_only_skipped": True}) + "\n" + tele
+        rust_asym = json.dumps({"passed": True, "rust_only_unsupported": True}) + "\n" + tele
+        asym = _compare({"state": "passed", "passed": True}, stock_asym, {"state": "passed", "passed": True}, rust_asym)
+        self.assertEqual(asym["not_exercised"], ["suite.rust_only_unsupported", "suite.stock_only_skipped"])
+        # Malformed / NaN suite summary fails parity even if followed by a passing summary.
+        nan_log = '{"passed": false, "elapsed_ms": NaN}\n{"passed": true}\n' + tele
+        nan_res = _compare({"state": "passed", "passed": True}, nan_log, {"state": "passed", "passed": True}, nan_log)
+        self.assertFalse(nan_res["passed"])
 
     def test_verdict_problem_and_compare_only_reject_teardown_unconfirmed_and_nan(self) -> None:
         passed_unconfirmed = {"state": "passed", "passed": True, "live_children": [], "teardown_unconfirmed": True}
