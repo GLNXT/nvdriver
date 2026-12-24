@@ -1086,6 +1086,14 @@ bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return test_gr_res
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
 /* managed mmap: identity DMA; chunk allocation with an injectable failure after half of one chunk */
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu) { (void)gpu_id; return (uintptr_t)cpu; }
+int nv_rs_uvm_cached_dma_prefix(u32 gpu_id, void *const *cpu_pages, u64 first_dma, u32 count)
+{
+    (void)gpu_id;
+    (void)first_dma;
+    if (!cpu_pages || !count || count > 32 || !cpu_pages[0])
+        return -1;
+    return 0;
+}
 static u32 test_uvm_inserted_pages;
 static int test_uvm_insert_page_rc;
 static u64 test_uvm_eager_budget = 16ULL * 1024 * 1024;
