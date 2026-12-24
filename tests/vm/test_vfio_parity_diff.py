@@ -432,8 +432,15 @@ class VfioParityDiffTests(unittest.TestCase):
 
     def test_diff_overflow_returns_none_and_compare_only_publishes_cleanly(self) -> None:
         self.assertEqual(vdiff._diff(1000.0, 1005.0, 1), 5.0)
+        self.assertEqual(vdiff._diff(1000, 1005, 1), 5)
         self.assertIsNone(vdiff._diff(-1e308, 1e308, 1))
+        self.assertIsNone(vdiff._diff(10**309, 10**309, 1))
+        self.assertIsNone(vdiff._diff(-(10**308), 10**308, 1))
         self.assertIsNone(vdiff._diff(float("nan"), 1.0, 1))
+        self.assertIsNone(vdiff._parse_num_unit("1" + "0" * 309 + " MiB", "mib"))
+        self.assertEqual(vdiff._parse_num_unit("512 MiB", "mib"), 512.0)
+        self.assertIsNone(vdiff._power_diff({"power_draw": -1e308}, {"power_draw": 1e308}))
+        self.assertEqual(vdiff._power_diff({"power_draw": 50.0}, {"power_draw": 52.5}), 2.5)
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             (s, _), (r, _) = self._pair(

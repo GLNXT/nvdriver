@@ -1758,23 +1758,45 @@ def validate_inputs(args: Any, sys_root: Path = Path("/sys")) -> Optional[str]:
     return next((c for c in checks if c), None)
 
 
-_SUITE_SUMMARY_PLAIN_KEY_RE = re.compile(r'"passed"\s*:')
-_SUITE_SUMMARY_ANY_KEY_RE = re.compile(r'"((?:[^"\\]|\\.)*)"\s*:')
-
-
 def _looks_like_suite_summary_line(line: str) -> bool:
-    """True when `line` contains a JSON member name decoding to `"passed"` (including `\\uXXXX` escapes)."""
-    if '"passed"' in line and _SUITE_SUMMARY_PLAIN_KEY_RE.search(line):
-        return True
-    for match in _SUITE_SUMMARY_ANY_KEY_RE.finditer(line):
-        raw_key = match.group(1)
-        if "\\" not in raw_key:
-            continue
-        try:
-            if json.loads(f'"{raw_key}"') == "passed":
-                return True
-        except (json.JSONDecodeError, ValueError):
-            continue
+    """True when `line` contains a JSON member name decoding to `"passed"` (including `\\uXXXX` escapes).
+
+    Uses a single-pass linear scan over quoted string tokens (tracking backslash escapes) so
+    truncated strings containing many escaped quotes never cause quadratic regex backtracking.
+    """
+    i = 0
+    n = len(line)
+    while i < n:
+        start = line.find('"', i)
+        if start < 0:
+            break
+        j = start + 1
+        has_escape = False
+        while j < n:
+            ch = line[j]
+            if ch == "\\":
+                has_escape = True
+                j += 2
+                continue
+            if ch == '"':
+                break
+            j += 1
+        if j >= n:
+            break
+        k = j + 1
+        while k < n and line[k] in " \t\r\n":
+            k += 1
+        if k < n and line[k] == ":":
+            if not has_escape:
+                if line[start + 1 : j] == "passed":
+                    return True
+            else:
+                try:
+                    if json.loads(line[start : j + 1]) == "passed":
+                        return True
+                except (json.JSONDecodeError, ValueError):
+                    pass
+        i = j + 1
     return False
 
 

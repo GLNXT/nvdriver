@@ -1133,8 +1133,13 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         self.assertFalse(got_rec[0]["passed"])
         self.assertIn("RecursionError", got_rec[0]["parse_error"])
         self.assertFalse(vfio.suites_passed(got_rec))
-        # Non-suite malformed `{...}` noise is still ignored cleanly.
-        clean = '{not json}\n{"other": NaN}\n{"passed": true, "elapsed_ms": 12.5}\n'
+        # Non-suite malformed `{...}` noise is still ignored cleanly, including long unterminated
+        # strings full of escaped quotes (verifies linear-time scanning with no regex backtracking).
+        clean = (
+            '{not json}\n{"other": NaN}\n'
+            + '{"noise":"' + '\\"' * 20000 + '\n'
+            + '{"passed": true, "elapsed_ms": 12.5}\n'
+        )
         got_clean = vfio.parse_suite_summaries(clean)
         self.assertEqual(got_clean, [{"passed": True, "elapsed_ms": 12.5}])
         self.assertTrue(vfio.suites_passed(got_clean))

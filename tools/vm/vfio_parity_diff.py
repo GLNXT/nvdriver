@@ -244,7 +244,13 @@ def _parse_num_unit(val: Any, family: str = "mib") -> float | None:
     if not m:
         return None
     scale = 1.0 if not m.group(2) else _UNIT_FAMILIES[family].get(m.group(2).lower())
-    return round(float(m.group(1)) * scale, 6) if scale is not None else None
+    if scale is None:
+        return None
+    value = float(m.group(1)) * scale
+    if not math.isfinite(value):
+        return None
+    rounded = round(value, 6)
+    return rounded if math.isfinite(rounded) else None
 
 
 POWER_KEYS = ("power_draw", "average_power_draw", "instant_power_draw")
@@ -255,7 +261,10 @@ def _power_fields(pwr: dict[str, Any]) -> dict[str, float]:
 
 def _power_diff(a: dict[str, float], b: dict[str, float]) -> float | None:
     """Delta of the first field both arms report; None when they share none (never average minus instantaneous)."""
-    return next((round(b[k] - a[k], 2) for k in POWER_KEYS if k in a and k in b), None)
+    for k in POWER_KEYS:
+        if k in a and k in b:
+            return _diff(a[k], b[k], 2)
+    return None
 
 def _power_w(pwr: dict[str, Any]) -> float | None:
     """First power reading in watts; a key that says N/A falls through to the next (older drivers print only `power_draw`)."""
@@ -287,13 +296,16 @@ def _gpu_metrics(gpu: Any) -> dict[str, Any]:
 def _diff(a: Any, b: Any, digits: int) -> float | None:
     def num(x: Any) -> bool:
         return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
-    if not (num(a) and num(b)):
+    try:
+        if not (num(a) and num(b)):
+            return None
+        diff = b - a
+        if not math.isfinite(diff):
+            return None
+        delta = round(diff, digits)
+        return delta if math.isfinite(delta) else None
+    except OverflowError:
         return None
-    diff = b - a
-    if not math.isfinite(diff):
-        return None
-    delta = round(diff, digits)
-    return delta if math.isfinite(delta) else None
 
 
 def extract_telemetry_metrics(
