@@ -35,6 +35,76 @@ def sandboxed_bind_script(root: Path) -> str:
 STOCK_OBJ = Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary")
 
 
+def build_minimal_ko(*, defined=(), crcs=None, undef=(), versions=None) -> bytes:
+    """Build a minimal little-endian ELF64 .ko for offline ABI validator tests."""
+    crcs = crcs or {}
+    versions = versions or {}
+
+    def add_str(buf: bytearray, text: str) -> int:
+        off = len(buf)
+        buf.extend(text.encode("ascii") + b"\x00")
+        return off
+
+    shstr = bytearray(b"\x00")
+    sh_names = {
+        ".shstrtab": add_str(shstr, ".shstrtab"),
+        ".strtab": add_str(shstr, ".strtab"),
+        ".symtab": add_str(shstr, ".symtab"),
+        "__kcrctab": add_str(shstr, "__kcrctab"),
+        "__versions": add_str(shstr, "__versions"),
+    }
+    strtab = bytearray(b"\x00")
+    kcrctab = bytearray()
+    syms = [struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)]  # STN_UNDEF
+    for name in defined:
+        no = add_str(strtab, name)
+        syms.append(struct.pack("<IBBHQQ", no, 0x10, 0, 1, 0, 0))  # STB_GLOBAL, defined
+    for name, crc in crcs.items():
+        no = add_str(strtab, f"__crc_{name}")
+        val_off = len(kcrctab)
+        kcrctab.extend(struct.pack("<I", crc & 0xFFFFFFFF))
+        syms.append(struct.pack("<IBBHQQ", no, 0x10, 0, 4, val_off, 4))  # section 4 = __kcrctab
+    for name in undef:
+        no = add_str(strtab, name)
+        syms.append(struct.pack("<IBBHQQ", no, 0x10, 0, 0, 0, 0))  # SHN_UNDEF
+    symtab = b"".join(syms)
+
+    ver_bytes = bytearray()
+    for name, crc in versions.items():
+        raw = name.encode("ascii")[:55]
+        ver_bytes.extend(struct.pack("<Q", crc & 0xFFFFFFFF) + raw.ljust(56, b"\x00"))
+
+    # Layout: 64B ELF header + sections + 6 * 64B section headers
+    payloads = [bytes(shstr), bytes(strtab), symtab, bytes(kcrctab), bytes(ver_bytes)]
+    body = bytearray(64)
+    offsets = []
+    for blob in payloads:
+        while len(body) % 8:
+            body.append(0)
+        offsets.append(len(body))
+        body.extend(blob)
+    while len(body) % 8:
+        body.append(0)
+    shoff = len(body)
+
+    shdrs = [
+        struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        struct.pack("<IIQQQQIIQQ", sh_names[".shstrtab"], 3, 0, 0, offsets[0], len(payloads[0]), 0, 0, 1, 0),
+        struct.pack("<IIQQQQIIQQ", sh_names[".strtab"], 3, 0, 0, offsets[1], len(payloads[1]), 0, 0, 1, 0),
+        struct.pack("<IIQQQQIIQQ", sh_names[".symtab"], 2, 0, 0, offsets[2], len(payloads[2]), 2, 1, 8, 24),
+        struct.pack("<IIQQQQIIQQ", sh_names["__kcrctab"], 1, 2, 0, offsets[3], len(payloads[3]), 0, 0, 4, 0),
+        struct.pack("<IIQQQQIIQQ", sh_names["__versions"], 1, 2, 0, offsets[4], len(payloads[4]), 0, 0, 32, 0),
+    ]
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+        1, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, len(shdrs), 1,
+    )
+    body[0:64] = ehdr
+    body.extend(b"".join(shdrs))
+    return bytes(body)
+
+
 class TestDevLoopScripts(unittest.TestCase):
     def test_shell_syntax_valid(self):
         for rel in ("tools/dev_mode.sh", "tools/dev_health.sh", "tools/dev_reload.sh"):
@@ -76,7 +146,10 @@ class TestDevLoopScripts(unittest.TestCase):
                         drm_loaded=False, drm_loaded_srcversion=None,
                         drm_rebuilt_srcversion=None, drm_params=None,
                         dkms_modules=None, mutate_on_rmmod=None,
-                        hold_lock=False, lock_symlink=None):
+                        mutate_between_stage=False, vermagic_map=None,
+                        elf_modules=None,
+                        hold_lock=False, lock_symlink=None,
+                        lock_readonly_dir=False, check_lock_mode=False):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -94,9 +167,13 @@ class TestDevLoopScripts(unittest.TestCase):
                 params.mkdir(parents=True)
                 (params / "uvm_sysfs_compat").write_text(live_uvm)
                 (params.parent / "initstate").write_text("live\n")
+            vm = vermagic_map or {}
             if display_status is not None:
                 (root / "sys/module/nvidia_rs_modeset").mkdir(parents=True)
-                (root / "nvidia_rs_modeset.ko").write_text("payload=modeset-new\n")
+                ms_body = "payload=modeset-new\n"
+                if "nvidia_rs_modeset" in vm:
+                    ms_body += f"vermagic={vm['nvidia_rs_modeset']}\n"
+                (root / "nvidia_rs_modeset.ko").write_text(ms_body)
             if display_failure:
                 module, status = display_failure
                 (root / "sys/module" / module).mkdir(parents=True, exist_ok=True)
@@ -113,6 +190,8 @@ class TestDevLoopScripts(unittest.TestCase):
                 drm_body = "payload=drm-new\n"
                 if drm_rebuilt_srcversion:
                     drm_body += f"srcversion={drm_rebuilt_srcversion}\n"
+                if "nvidia_rs_drm" in vm:
+                    drm_body += f"vermagic={vm['nvidia_rs_drm']}\n"
                 (root / "nvidia_rs_drm.ko").write_text(drm_body)
             if dkms_modules:
                 dkms_dir = root / "dkms"
@@ -132,6 +211,8 @@ class TestDevLoopScripts(unittest.TestCase):
                     body = f"payload=bridge-new:{origin_tag}/{bridge}.ko\n"
                     if rebuilt_srcversion:
                         body += f"srcversion={rebuilt_srcversion}\n"
+                    if bridge in vm:
+                        body += f"vermagic={vm[bridge]}\n"
                     (ko_dir / f"{bridge}.ko").write_text(body)
                 if loaded_srcversion:
                     (root / "sys/module" / bridge / "srcversion").write_text(loaded_srcversion + "\n")
@@ -139,7 +220,13 @@ class TestDevLoopScripts(unittest.TestCase):
                     (root / "sys/module" / bridge / "holders" / holder).mkdir(parents=True)
             for holder in core_holders:
                 (root / "sys/module/nvidia_rs/holders" / holder).mkdir(parents=True)
-            (root / "driver.ko").write_text("payload=core-new\n")
+            core_body = "payload=core-new\n"
+            if "nvidia_rs" in vm:
+                core_body += f"vermagic={vm['nvidia_rs']}\n"
+            (root / "driver.ko").write_text(core_body)
+            if elf_modules:
+                for rel_name, blob in elf_modules.items():
+                    (root / rel_name).write_bytes(blob)
             (tools / "dev_health.sh").write_text(
                 'printf "health:%s\\n" "$1" >> "$TEST_ROOT/services.log"\n'
                 'if [ "$1" = pre ]; then\n'
@@ -155,6 +242,15 @@ class TestDevLoopScripts(unittest.TestCase):
             source = (REPO / "tools/dev_reload.sh").read_text()
             for name in ("sys", "proc", "dev", "run"):
                 source = source.replace(f"/{name}/", f"{root}/{name}/")
+            if mutate_between_stage:
+                # Simulate a concurrent build overwriting driver.ko right after driver.ko is
+                # copied and before dependent modules are copied.
+                source = source.replace(
+                    'stage_new_ko "$KO" "$KO_SNAP"\n',
+                    'stage_new_ko "$KO" "$KO_SNAP"\n'
+                    'printf "payload=MUTATED-MID-STAGE\\n" > "$KO"\n',
+                    1,
+                )
             if display_failure:
                 # Inject a wait result only for the targeted display module; other modules
                 # (bridges and any display module unloaded earlier) still run fake rmmod so
@@ -170,6 +266,7 @@ class TestDevLoopScripts(unittest.TestCase):
             script.write_text(source)
             commands = {
                 "sudo": 'printf "sudo:%s\\n" "$*" >&2\ncase "$1" in\n'
+                'sh) shift; exec /bin/sh "$@" ;;\n'
                 'rmmod) [ -d "$TEST_ROOT/sys/module/$2" ] || exit 1\n'
                 '[ "$2" != nvidia_rs ] || [ "$TEST_CORE_RMMOD_FAIL" = 0 ] || exit 1\n'
                 'rm -r "$TEST_ROOT/sys/module/$2"\n'
@@ -190,8 +287,8 @@ class TestDevLoopScripts(unittest.TestCase):
                 '  *) mod=$base ;;\n'
                 'esac\n'
                 '[ ! -e "$TEST_ROOT/sys/module/$mod" ] || exit 17\n'
-                'payload=$(head -n 1 "$2")\n'
-                'printf "insmod-payload:%s:%s\\n" "$mod" "$payload" >&2\n'
+                'payload=$(grep -a -m1 "^payload=" "$2" 2>/dev/null || true)\n'
+                'if [ -n "$payload" ]; then printf "insmod-payload:%s:%s\\n" "$mod" "$payload" >&2; fi\n'
                 'printf "%s\\n" "$*"\n'
                 'case "$mod" in\n'
                 '  nvidia_rs_modeset) [ "$TEST_DISPLAY_STATUS" -eq 0 ] || exit "$TEST_DISPLAY_STATUS" ;;\n'
@@ -228,18 +325,22 @@ class TestDevLoopScripts(unittest.TestCase):
                 'if [ "$TEST_START_TIMEOUT" = 1 ]; then exit 124; fi\n'
                 'exec "$@"\n',
                 "ls": "exit 0\n",
-                # Read srcversion embedded in the fake .ko (survives staging copies) and serve
-                # installed/DKMS candidates for modinfo -n.
+                # Read srcversion/vermagic embedded in fake .ko files (survives staging copies)
+                # and serve installed/DKMS candidates for modinfo -n.
                 "modinfo": 'if [ "$1" = -n ]; then\n'
                 '  for cand in "$TEST_ROOT/dkms/$2.ko" "$TEST_ROOT/dkms/$2.ko.zst" "$TEST_ROOT/dkms/$2.ko.xz"; do\n'
                 '    [ -f "$cand" ] && { printf "%s\\n" "$cand"; exit 0; }\n'
                 '  done\n'
                 '  exit 1\n'
                 'fi\n'
-                '[ "$1" = -F ] && [ "$2" = srcversion ] || exit 1\n'
-                'val=$(sed -n "s/^srcversion=//p" "$3" 2>/dev/null | head -n 1)\n'
-                'if [ -n "$val" ]; then printf "%s\\n" "$val"; exit 0; fi\n'
-                'cat "$3.srcversion" 2>/dev/null || exit 1\n',
+                '[ "$1" = -F ] || exit 1\n'
+                'case "$2" in\n'
+                'srcversion|vermagic)\n'
+                '  val=$(grep -a -m1 "^$2=" "$3" 2>/dev/null | sed "s/^$2=//")\n'
+                '  if [ -n "$val" ]; then printf "%s\\n" "$val"; exit 0; fi\n'
+                '  cat "$3.$2" 2>/dev/null || exit 1 ;;\n'
+                '*) exit 1 ;;\n'
+                'esac\n',
             }
             for name, body in commands.items():
                 command = bin_dir / name
@@ -248,7 +349,17 @@ class TestDevLoopScripts(unittest.TestCase):
             lock_path = root / "run/nv-rs-dev-reload.lock"
             lock_fd = None
             if lock_symlink is not None:
-                lock_path.symlink_to(lock_symlink)
+                target = root / "driver.ko" if lock_symlink == "EXISTING_FILE" else Path(lock_symlink)
+                if lock_symlink == "EXISTING_FILE":
+                    self.assertTrue(target.exists(), "existing-file symlink target must exist")
+                lock_path.symlink_to(target)
+            elif lock_readonly_dir:
+                lock_path.touch()
+                lock_path.chmod(0o644)
+                if hold_lock:
+                    lock_fd = os.open(lock_path, os.O_RDONLY)
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                (root / "run").chmod(0o555)
             elif hold_lock:
                 lock_path.touch()
                 lock_fd = os.open(lock_path, os.O_RDONLY)
@@ -279,11 +390,22 @@ class TestDevLoopScripts(unittest.TestCase):
                     env=env, capture_output=True, text=True, timeout=5,
                 )
             finally:
+                if lock_readonly_dir:
+                    (root / "run").chmod(0o755)
                 if lock_fd is not None:
                     os.close(lock_fd)
-            # Per-run staging directory must always be cleaned up on exit.
+            if check_lock_mode:
+                self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600,
+                                 f"reload lock must be mode 0600, got {oct(lock_path.stat().st_mode)}")
+                # Lock must have been released on exit so a subsequent non-blocking flock succeeds.
+                check_fd = os.open(lock_path, os.O_RDONLY)
+                try:
+                    fcntl.flock(check_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(check_fd)
+            # Per-run staging and lock-helper temp directories must always be cleaned up on exit.
             self.assertEqual(list(tmp_dir.iterdir()), [],
-                             f"staging temp dir leaked: {list(tmp_dir.iterdir())}")
+                             f"temp dir leaked: {list(tmp_dir.iterdir())}")
             log = root / "services.log"
             return proc, log.read_text() if log.exists() else ""
 
@@ -477,7 +599,115 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertNotIn("MUTATED", proc.stderr)
         self.assertIn("health:post", calls)
 
+        # Mutating driver.ko between snapshot copies must be caught before stopping persistence
+        # or unloading any module.
+        proc, calls = self.exercise_reload(
+            display_status=0,
+            drm_loaded=True,
+            persisted=True,
+            mutate_between_stage=True,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("changed while staging replacement modules", proc.stderr)
+        for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
+            self.assertNotIn(action, proc.stdout + proc.stderr + calls)
+
+    def test_staged_module_set_validates_vermagic_and_elf_abi_before_teardown(self):
+        # Mismatched vermagic across staged modules must refuse before teardown.
+        proc, calls = self.exercise_reload(
+            display_status=0,
+            persisted=True,
+            vermagic_map={
+                "nvidia_rs": "7.0.0-48-generic SMP preempt mod_unload modversions",
+                "nvidia_rs_modeset": "6.8.0-100-generic SMP preempt mod_unload modversions",
+            },
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("vermagic", proc.stderr)
+        for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
+            self.assertNotIn(action, proc.stdout + proc.stderr + calls)
+
+        # Real ELF64 consumer/provider symbol & __versions CRC validation:
+        core_ko = build_minimal_ko(
+            defined=("nv_rs_modeset_op", "nv_rs_trace_fail"),
+            crcs={"nv_rs_modeset_op": 0x11223344, "nv_rs_trace_fail": 0x55667788},
+        )
+        modeset_ok = build_minimal_ko(
+            defined=("nv_rs_kms_get_ops_v2",),
+            crcs={"nv_rs_kms_get_ops_v2": 0xAABBCCDD},
+            undef=("nv_rs_modeset_op",),
+            versions={"nv_rs_modeset_op": 0x11223344},
+        )
+        drm_ok = build_minimal_ko(
+            undef=("nv_rs_kms_get_ops_v2", "nv_rs_trace_fail"),
+            versions={"nv_rs_kms_get_ops_v2": 0xAABBCCDD, "nv_rs_trace_fail": 0x55667788},
+        )
+        proc, calls = self.exercise_reload(
+            display_status=0,
+            drm_loaded=True,
+            elf_modules={
+                "driver.ko": core_ko,
+                "nvidia_rs_modeset.ko": modeset_ok,
+                "nvidia_rs_drm.ko": drm_ok,
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("health:post", calls)
+
+        # Mismatched CRC between modeset provider and DRM consumer refuses before teardown.
+        drm_bad_crc = build_minimal_ko(
+            undef=("nv_rs_kms_get_ops_v2",),
+            versions={"nv_rs_kms_get_ops_v2": 0xDEADBEEF},
+        )
+        proc, calls = self.exercise_reload(
+            display_status=0,
+            drm_loaded=True,
+            persisted=True,
+            elf_modules={
+                "driver.ko": core_ko,
+                "nvidia_rs_modeset.ko": modeset_ok,
+                "nvidia_rs_drm.ko": drm_bad_crc,
+            },
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("modversion mismatch on nv_rs_kms_get_ops_v2", proc.stderr)
+        for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
+            self.assertNotIn(action, proc.stdout + proc.stderr + calls)
+
+        # Missing exported nv_rs_* symbol refuses before teardown even without CRC mismatch.
+        drm_missing_sym = build_minimal_ko(undef=("nv_rs_kms_missing_export",))
+        proc, calls = self.exercise_reload(
+            display_status=0,
+            drm_loaded=True,
+            persisted=True,
+            elf_modules={
+                "driver.ko": core_ko,
+                "nvidia_rs_modeset.ko": modeset_ok,
+                "nvidia_rs_drm.ko": drm_missing_sym,
+            },
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("references missing symbol(s)", proc.stderr)
+        self.assertIn("nv_rs_kms_missing_export", proc.stderr)
+        for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
+            self.assertNotIn(action, proc.stdout + proc.stderr + calls)
+
     def test_dev_reload_refuses_concurrent_run_via_flock_and_symlink_lock(self):
+        # Fresh reload creates a mode-0600 lock file and releases it on exit.
+        proc, _ = self.exercise_reload(check_lock_mode=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        # Non-writable lock directory (modeling /run for a non-root sudoer) uses the sudo
+        # helper, tightens permissions to 0600, releases on exit, and still refuses contention.
+        proc, _ = self.exercise_reload(lock_readonly_dir=True, check_lock_mode=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc, calls = self.exercise_reload(lock_readonly_dir=True, hold_lock=True, persisted=True)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("another dev_reload.sh is already running", proc.stderr)
+        for action in ("--unbind", "sudo:rmmod", "sudo:insmod"):
+            self.assertNotIn(action, proc.stdout + proc.stderr)
+        self.assertEqual(calls, "")
+
         proc, calls = self.exercise_reload(hold_lock=True, persisted=True)
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertIn("another dev_reload.sh is already running", proc.stderr)
@@ -485,7 +715,7 @@ class TestDevLoopScripts(unittest.TestCase):
             self.assertNotIn(action, proc.stdout + proc.stderr)
         self.assertEqual(calls, "")
 
-        for target in ("nonexistent-target", "driver.ko"):
+        for target in ("nonexistent-target", "EXISTING_FILE"):
             with self.subTest(symlink_target=target):
                 proc, calls = self.exercise_reload(lock_symlink=target)
                 self.assertEqual(proc.returncode, 1, proc.stderr)

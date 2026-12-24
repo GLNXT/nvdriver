@@ -44,37 +44,118 @@ STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 [ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
 
 # Serialize concurrent reloads so two runs cannot race teardown, rollback, or module loads.
+# Keep the lock file mode 0600 (root-owned under /run) so unrelated local users cannot open
+# and flock it to block authorized reloads.
+LOCK_HELPER_DIR=
+LOCK_HELPER_PID=
+LOCK_HOLD_OPEN=0
+STAGE_DIR=
+REPORT_REMOVED_BRIDGES_ON_EXIT=0
+RESTORE_PERSIST_ON_EXIT=0
+on_exit() {
+    exit_rc=$?
+    trap - 0
+    if [ "$REPORT_REMOVED_BRIDGES_ON_EXIT" -ne 0 ]; then
+        report_removed_bridges
+    fi
+    if [ "$RESTORE_PERSIST_ON_EXIT" -ne 0 ]; then
+        restore_persistence || { [ "$exit_rc" -ne 0 ] || exit_rc=1; }
+    fi
+    [ -z "$STAGE_DIR" ] || rm -rf "$STAGE_DIR"
+    if [ "$LOCK_HOLD_OPEN" -ne 0 ]; then
+        exec 8>&-
+        LOCK_HOLD_OPEN=0
+    fi
+    if [ -n "$LOCK_HELPER_PID" ]; then
+        wait "$LOCK_HELPER_PID" 2>/dev/null || :
+    fi
+    [ -z "$LOCK_HELPER_DIR" ] || rm -rf "$LOCK_HELPER_DIR"
+    exit "$exit_rc"
+}
+trap on_exit 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 LOCK_FILE=${NV_RS_DEV_RELOAD_LOCK:-/run/nv-rs-dev-reload.lock}
 if command -v flock >/dev/null 2>&1; then
     if [ -L "$LOCK_FILE" ]; then
         echo "refusing: reload lock $LOCK_FILE is a symlink" >&2
         exit 1
     fi
-    if [ ! -e "$LOCK_FILE" ]; then
-        LOCK_DIR=$(dirname "$LOCK_FILE")
-        if [ -w "$LOCK_DIR" ]; then
-            (umask 022; set -C; : > "$LOCK_FILE") 2>/dev/null || [ -e "$LOCK_FILE" ] || {
-                echo "cannot create reload lock $LOCK_FILE; no reload attempted" >&2
-                exit 1
-            }
-        else
-            sudo sh -c 'umask 022; set -C; [ -e "$1" ] || : > "$1"' _ "$LOCK_FILE" 2>/dev/null || [ -e "$LOCK_FILE" ] || {
+    LOCK_DIR=$(dirname "$LOCK_FILE")
+    if [ -w "$LOCK_DIR" ]; then
+        if [ ! -e "$LOCK_FILE" ]; then
+            (umask 077; set -C; : > "$LOCK_FILE") 2>/dev/null || [ -e "$LOCK_FILE" ] || {
                 echo "cannot create reload lock $LOCK_FILE; no reload attempted" >&2
                 exit 1
             }
         fi
-    fi
-    if [ -L "$LOCK_FILE" ] || [ ! -f "$LOCK_FILE" ]; then
-        echo "refusing: reload lock $LOCK_FILE is not a regular file" >&2
-        exit 1
-    fi
-    exec 9<"$LOCK_FILE" || {
-        echo "cannot open reload lock $LOCK_FILE; no reload attempted" >&2
-        exit 1
-    }
-    if ! flock -n 9; then
-        echo "refusing: another dev_reload.sh is already running ($LOCK_FILE)" >&2
-        exit 2
+        if [ -L "$LOCK_FILE" ] || [ ! -f "$LOCK_FILE" ]; then
+            echo "refusing: reload lock $LOCK_FILE is not a regular file" >&2
+            exit 1
+        fi
+        chmod 0600 "$LOCK_FILE" 2>/dev/null || :
+        exec 9<"$LOCK_FILE" || {
+            echo "cannot open reload lock $LOCK_FILE; no reload attempted" >&2
+            exit 1
+        }
+        if ! flock -n 9; then
+            echo "refusing: another dev_reload.sh is already running ($LOCK_FILE)" >&2
+            exit 2
+        fi
+    else
+        # Non-writable lock directory (e.g. /run as a non-root sudoer): keep the lock file
+        # root-owned 0600 and hold flock in a sudo helper synchronized over private FIFOs so
+        # the lock releases automatically when this script exits.
+        LOCK_HELPER_DIR=$(mktemp -d "${TMPDIR:-/tmp}/nv-rs-dev-reload-lock.XXXXXX") || {
+            echo "cannot create lock helper directory; no reload attempted" >&2
+            exit 1
+        }
+        mkfifo -m 0600 "$LOCK_HELPER_DIR/ready" "$LOCK_HELPER_DIR/hold" || {
+            echo "cannot prepare lock helper pipes; no reload attempted" >&2
+            exit 1
+        }
+        exec 8<>"$LOCK_HELPER_DIR/hold"
+        LOCK_HOLD_OPEN=1
+        (
+            exec 8<&-
+            sudo sh -c '
+                umask 077
+                if [ -L "$1" ]; then printf "symlink\n"; exit 1; fi
+                if [ ! -e "$1" ]; then
+                    (set -C; : > "$1") 2>/dev/null || [ -e "$1" ] || { printf "create\n"; exit 1; }
+                fi
+                if [ -L "$1" ] || [ ! -f "$1" ]; then printf "notreg\n"; exit 1; fi
+                chmod 0600 "$1" 2>/dev/null || :
+                exec 9<"$1" || { printf "open\n"; exit 1; }
+                if ! flock -n 9; then printf "busy\n"; exit 2; fi
+                exec 7<"$2" || { printf "hold\n"; exit 1; }
+                printf "ok\n"
+                cat <&7 >/dev/null 2>&1
+            ' _ "$LOCK_FILE" "$LOCK_HELPER_DIR/hold"
+        ) > "$LOCK_HELPER_DIR/ready" &
+        LOCK_HELPER_PID=$!
+        IFS= read -r lock_status < "$LOCK_HELPER_DIR/ready" || lock_status=
+        case "$lock_status" in
+        ok) ;;
+        busy)
+            echo "refusing: another dev_reload.sh is already running ($LOCK_FILE)" >&2
+            exit 2
+            ;;
+        symlink)
+            echo "refusing: reload lock $LOCK_FILE is a symlink" >&2
+            exit 1
+            ;;
+        notreg)
+            echo "refusing: reload lock $LOCK_FILE is not a regular file" >&2
+            exit 1
+            ;;
+        *)
+            echo "cannot acquire reload lock $LOCK_FILE; no reload attempted" >&2
+            exit 1
+            ;;
+        esac
     fi
 fi
 
@@ -119,6 +200,159 @@ stage_new_ko() {
     if ! cp "$1" "$2"; then
         echo "cannot snapshot $1 before reload; no reload attempted" >&2
         exit 1
+    fi
+}
+
+# Verify that all staged replacement modules came from one undisturbed build and match each
+# other's vermagic and exported/imported nv_rs_* ELF symbols and modversion CRCs before any
+# service is stopped or module unloaded.
+verify_staged_pair_unchanged() {
+    if ! cmp -s "$1" "$2"; then
+        echo "refusing: $1 changed while staging replacement modules; retry after the build finishes" >&2
+        exit 1
+    fi
+}
+
+verify_staged_set() {
+    verify_staged_pair_unchanged "$KO" "$KO_SNAP"
+    set -- "$KO_SNAP"
+    if [ "$RELOAD_MODESET" -ne 0 ]; then
+        verify_staged_pair_unchanged "$MODESET_KO" "$MODESET_SNAP"
+        set -- "$@" "$MODESET_SNAP"
+    fi
+    if [ "$RELOAD_DRM" -ne 0 ]; then
+        verify_staged_pair_unchanged "$DRM_KO" "$DRM_SNAP"
+        set -- "$@" "$DRM_SNAP"
+    fi
+    for b in $BRIDGES; do
+        verify_staged_pair_unchanged "$(bridge_ko "$b")" "$STAGE_DIR/new/$b.ko"
+        set -- "$@" "$STAGE_DIR/new/$b.ko"
+    done
+    [ "$#" -gt 1 ] || return 0
+    core_vm=$(modinfo -F vermagic "$KO_SNAP" 2>/dev/null) || core_vm=
+    if [ -n "$core_vm" ]; then
+        for snap in "$@"; do
+            [ "$snap" != "$KO_SNAP" ] || continue
+            dep_vm=$(modinfo -F vermagic "$snap" 2>/dev/null) || dep_vm=
+            if [ "$dep_vm" != "$core_vm" ]; then
+                echo "refusing: staged $(basename "$snap") vermagic ($dep_vm) does not match $(basename "$KO_SNAP") ($core_vm); no reload attempted" >&2
+                exit 1
+            fi
+        done
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$@" <<'PY' || exit 1
+import os
+import struct
+import sys
+
+paths = sys.argv[1:]
+elf_flags = []
+for p in paths:
+    with open(p, "rb") as fh:
+        elf_flags.append(fh.read(4) == b"\x7fELF")
+if not any(elf_flags):
+    sys.exit(0)
+if not all(elf_flags):
+    bad = [os.path.basename(p) for p, ok in zip(paths, elf_flags) if not ok]
+    sys.stderr.write(f"refusing: staged module(s) are not valid ELF objects: {', '.join(bad)}; no reload attempted\n")
+    sys.exit(1)
+
+def parse_ko(path):
+    with open(path, "rb") as fh:
+        data = fh.read()
+    if len(data) < 64 or data[4] != 2 or data[5] != 1:
+        raise ValueError(f"{os.path.basename(path)}: unsupported or truncated ELF64 header")
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+    if e_shoff == 0 or e_shentsize < 64 or e_shoff + 64 > len(data):
+        raise ValueError(f"{os.path.basename(path)}: truncated ELF section table")
+    sh0 = struct.unpack_from("<IIQQQQIIQQ", data, e_shoff)
+    if e_shnum == 0:
+        e_shnum = sh0[5]
+    if e_shstrndx == 0xFFFF:
+        e_shstrndx = sh0[6]
+    if e_shnum == 0 or e_shstrndx >= e_shnum or e_shoff + e_shnum * e_shentsize > len(data):
+        raise ValueError(f"{os.path.basename(path)}: truncated ELF section headers")
+    secs = [struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+    shstr_sh = secs[e_shstrndx]
+    shstr = data[shstr_sh[4] : shstr_sh[4] + shstr_sh[5]]
+    by_name = {}
+    for i, sh in enumerate(secs):
+        no = sh[0]
+        end = shstr.find(b"\0", no)
+        if end >= 0:
+            by_name[shstr[no:end].decode("latin1")] = (i, sh)
+    symtab_info = by_name.get(".symtab")
+    if not symtab_info:
+        raise ValueError(f"{os.path.basename(path)}: missing .symtab")
+    _, sym_sh = symtab_info
+    str_sh = secs[sym_sh[6]]
+    strtab = data[str_sh[4] : str_sh[4] + str_sh[5]]
+    crcs, defined, undef_nv = {}, set(), set()
+    ent = sym_sh[9] or 24
+    for pos in range(sym_sh[4], sym_sh[4] + sym_sh[5], ent):
+        if pos + 24 > len(data):
+            raise ValueError(f"{os.path.basename(path)}: truncated .symtab")
+        st_name, st_info, _other, st_shndx, st_value, _size = struct.unpack_from("<IBBHQQ", data, pos)
+        end = strtab.find(b"\0", st_name)
+        if end < 0:
+            continue
+        name = strtab[st_name:end].decode("latin1")
+        if not name:
+            continue
+        if st_shndx == 0:
+            if name.startswith("nv_rs_"):
+                undef_nv.add(name)
+        elif name.startswith("__crc_"):
+            sym = name[6:]
+            if st_shndx == 0xFFF1:
+                crcs[sym] = st_value & 0xFFFFFFFF
+            elif st_shndx < e_shnum:
+                c_off = secs[st_shndx][4] + st_value
+                if c_off + 4 <= len(data):
+                    crcs[sym] = struct.unpack_from("<I", data, c_off)[0]
+        elif (st_info >> 4) in (1, 2):
+            defined.add(name)
+    req_crcs = {}
+    if "__versions" in by_name:
+        _, vsh = by_name["__versions"]
+        vdata = data[vsh[4] : vsh[4] + vsh[5]]
+        for off in range(0, len(vdata) - 63, 64):
+            crc = struct.unpack_from("<Q", vdata, off)[0] & 0xFFFFFFFF
+            raw = vdata[off + 8 : off + 64].split(b"\0", 1)[0].decode("latin1")
+            if raw:
+                req_crcs[raw] = crc
+    return {"defined": defined, "crcs": crcs, "undef_nv": undef_nv, "req_crcs": req_crcs}
+
+try:
+    parsed = {p: parse_ko(p) for p in paths}
+except Exception as exc:
+    sys.stderr.write(f"refusing: cannot validate staged module set ({exc}); no reload attempted\n")
+    sys.exit(1)
+
+all_defined = set().union(*(info["defined"] for info in parsed.values()))
+all_crcs = {}
+for info in parsed.values():
+    all_crcs.update(info["crcs"])
+
+for path, info in parsed.items():
+    mod = os.path.basename(path)
+    missing = sorted(info["undef_nv"] - all_defined)
+    if missing:
+        sys.stderr.write(
+            f"refusing: staged {mod} references missing symbol(s) in staged set: "
+            f"{', '.join(missing[:5])}; no reload attempted\n"
+        )
+        sys.exit(1)
+    for sym, want in info["req_crcs"].items():
+        if sym in all_crcs and all_crcs[sym] != want:
+            sys.stderr.write(
+                f"refusing: staged {mod} modversion mismatch on {sym} "
+                f"(consumer {want:#010x} != provider {all_crcs[sym]:#010x}); no reload attempted\n"
+            )
+            sys.exit(1)
+PY
     fi
 }
 
@@ -197,22 +431,6 @@ for h in /sys/module/nvidia_rs/holders/*; do
 done
 [ -z "$users" ] || { echo "refusing: nvidia_rs is in use by:$users (unload those first)"; exit 2; }
 
-STAGE_DIR=
-REPORT_REMOVED_BRIDGES_ON_EXIT=0
-RESTORE_PERSIST_ON_EXIT=0
-on_exit() {
-    exit_rc=$?
-    trap - 0
-    if [ "$REPORT_REMOVED_BRIDGES_ON_EXIT" -ne 0 ]; then
-        report_removed_bridges
-    fi
-    if [ "$RESTORE_PERSIST_ON_EXIT" -ne 0 ]; then
-        restore_persistence || { [ "$exit_rc" -ne 0 ] || exit_rc=1; }
-    fi
-    [ -z "$STAGE_DIR" ] || rm -rf "$STAGE_DIR"
-    exit "$exit_rc"
-}
-
 # Puts back the bridges this run removed, from snapshotted files of the loaded generation,
 # while the old core is still in. A bridge without such a file is reported instead of
 # loading the rebuilt one.
@@ -247,10 +465,6 @@ STAGE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/nv-rs-dev-reload.XXXXXX") || {
     echo "cannot create staging directory; no reload attempted" >&2
     exit 1
 }
-trap on_exit 0
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
 mkdir -p "$STAGE_DIR/new" "$STAGE_DIR/old" || {
     echo "cannot prepare staging directory; no reload attempted" >&2
     exit 1
@@ -280,6 +494,7 @@ for b in $BRIDGES; do
         MODESET_BRIDGE_OLD_SNAP=$(snapshot_loaded_ko "$b" "$(bridge_ko "$b")" "$STAGE_DIR/old") ;;
     esac
 done
+verify_staged_set
 
 holders() {
     for p in /proc/[0-9]*; do
@@ -291,7 +506,7 @@ holders() {
 
 rmmod_wait() {
     mod="$1"
-    sudo rmmod "$mod" 9<&- &
+    sudo rmmod "$mod" 8>&- 9<&- &
     RMMOD=$!
     i=0
     while kill -0 "$RMMOD" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
@@ -448,7 +663,7 @@ if [ -e /sys/module/nvidia_rs ]; then
     # Every PCI domain, not only 0000.
     for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
         [ -e "$d" ] || continue
-        ( echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null ) 9<&- &
+        ( echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null ) 8>&- 9<&- &
         UNBIND=$!
         i=0
         while kill -0 "$UNBIND" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
