@@ -1144,7 +1144,12 @@ def cuda_cleanup_and_mismatch_cases():
         cu = GraphUpdateCU(update_res=update_res)
         g = FakeG(cu)
         reads = iter(read_values)
-        g.d2h = lambda p, n: struct.pack(f"<{n // 4}I", *([next(reads)] * (n // 4)))
+
+        def d2h(p, n):
+            cu.calls.append("d2h")
+            return struct.pack(f"<{n // 4}I", *([next(reads)] * (n // 4)))
+
+        g.d2h = d2h
         return cu, g
 
     cu, g = make_graph_case(0, [5, 5, 1])
@@ -1156,6 +1161,10 @@ def cuda_cleanup_and_mismatch_cases():
     must("cuGraphLaunch" in cu.calls[update_idx + 1:], cu.calls)
     must(cu.launches[-1] == (cu.exec_handle, cu.stream_handle), cu.launches)
     must(cu.synced_streams and all(s == cu.stream_handle for s in cu.synced_streams), cu.synced_streams)
+    must(cu.calls.count("d2h") == 3, cu.calls)
+    for i, name in enumerate(cu.calls):
+        if name == "d2h":
+            must(i > 0 and cu.calls[i - 1] in ("cuStreamSynchronize", "d2h"), cu.calls)
     must(cu.destroyed_streams == [cu.stream_handle], cu.destroyed_streams)
 
     cu, g = make_graph_case(0, [5, 5, 9])
