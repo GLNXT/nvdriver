@@ -386,6 +386,40 @@ class VfioParityDiffTests(unittest.TestCase):
         self.assertEqual(res["not_exercised"], ["a"])
         self.assertEqual(_compare({"state": "passed", "passed": True}, "PASS a\n" + tele, {"state": "passed", "passed": True}, "PASS a\n" + tele)["not_exercised"], [])
 
+    def test_suite_json_skips_are_recorded_in_not_exercised(self) -> None:
+        tele = _smi_block("1530 MHz")
+        suite_line = json.dumps({
+            "passed": True,
+            "coop_skipped": True,
+            "wmma_shfl_skipped": False,
+            "nvkms_skipped": 0,
+            "ipc_unsupported": True,
+            "nested": {"llama_skipped": "missing model", "ok_skipped": ""},
+        })
+        log = suite_line + "\n" + tele
+        res = _compare({"state": "passed", "passed": True}, log, {"state": "passed", "passed": True}, log)
+        self.assertTrue(res["passed"])
+        self.assertEqual(
+            res["not_exercised"],
+            ["suite.coop_skipped", "suite.ipc_unsupported", "suite.nested.llama_skipped"],
+        )
+
+    def test_verdict_problem_and_compare_only_reject_teardown_unconfirmed_and_nan(self) -> None:
+        passed_unconfirmed = {"state": "passed", "passed": True, "live_children": [], "teardown_unconfirmed": True}
+        self.assertIn("teardown_unconfirmed", vdiff.verdict_problem(passed_unconfirmed) or "")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (s, _), (r, _) = self._pair(p, r=dict(report_extra={"teardown_unconfirmed": True}))
+            self.assertIn("teardown_unconfirmed", self._cli(self._co(s, r, "--out-dir", str(p / "o"))))
+            bad = p / "bad_report.json"
+            bad.write_text('{"state": "passed", "passed": true, "elapsed_ms": NaN}\n')
+            self.assertIsNone(vdiff._read_report(bad))
+            (p / "nan").mkdir()
+            (s2, _), (r2, _) = self._pair(p / "nan")
+            raw = (r2 / "report.json").read_text().rstrip().removesuffix("}") + ', "nan_field": NaN}\n'
+            (r2 / "report.json").write_text(raw)
+            self.assertIn("non-standard JSON constant", self._cli(self._co(s2, r2, "--out-dir", str(p / "o2"))))
+
     def test_unknown_tree_and_unhashed_host_inputs_are_refused(self) -> None:
         tele = "PASS a\n" + _smi_block("1 MHz")
         for cfg, why in (({**_CFG, "tree": "unknown"}, "unknown"), (_CFG, None),

@@ -424,6 +424,8 @@ def verdict_problem(report: Any) -> str | None:
         return f"report state is {state!r}, not a final verdict (passed/failed): {report.get('error') or 'run not finished'}"
     if report.get("live_children"):
         return "report lists live children: the run did not end cleanly"
+    if report.get("teardown_unconfirmed"):
+        return "report marks teardown_unconfirmed: a child may still be running"
     if type(passed) is not bool:
         return f"report `passed` is {passed!r}, not a boolean"
     if passed != (state == "passed"):
@@ -629,6 +631,32 @@ def uvm_problem(stock_report: Any) -> tuple[bool | None, dict[str, Any] | None]:
         "so the rust arm was not compared against a stock baseline that could serve UVM: not a pass")}
 
 
+def _suite_skips(summaries: list[dict[str, Any]]) -> list[str]:
+    """Sorted `suite.<path>` names for every truthy `*_skipped` / `*_unsupported` key in `summaries`."""
+    found: set[str] = set()
+
+    def walk(obj: Any, prefix: str) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                path = f"{prefix}.{k}" if prefix else str(k)
+                if isinstance(k, str) and (k.endswith("_skipped") or k.endswith("_unsupported")):
+                    if (
+                        v is True
+                        or (isinstance(v, str) and v.strip())
+                        or (isinstance(v, int) and not isinstance(v, bool) and v > 0)
+                    ):
+                        found.add(f"suite.{path}")
+                elif isinstance(v, (dict, list)):
+                    walk(v, path)
+        elif isinstance(obj, list):
+            for item in obj:
+                walk(item, prefix)
+
+    for summary in summaries:
+        walk(summary, "")
+    return sorted(found)
+
+
 def _detail_signature(detail: str) -> str:
     """The detail with each volatile number replaced by a marker that keeps its key or unit (`5 ms` != `5 us`)."""
     return _VOLATILE_DETAIL.sub(lambda m: f"<volatile:{m.group('key') or m.group('unit')}>", detail)
@@ -735,6 +763,10 @@ def compare_artifacts(
             not_exercised.append(chk)
         elif s_d != r_d:
             volatile_details.append({"check": chk, "stock_detail": s_d, "rust_detail": r_d})
+
+    for skip_key in sorted(set(_suite_skips(stock_wl["suite_jsons"])) | set(_suite_skips(rust_wl["suite_jsons"]))):
+        if skip_key not in not_exercised:
+            not_exercised.append(skip_key)
 
     # An arm must have exercised something: a PASS check or a passing suite summary. SKIP-only or
     # empty output proves nothing, so the comparison fails rather than passing on nothing.
@@ -872,10 +904,10 @@ def _read_report(path: Path) -> dict[str, Any] | None:
     try:
         dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
-            rep = json.loads(_read_in(dfd, path.name))
+            rep = _rvg().strict_json_loads(_read_in(dfd, path.name))
         finally:
             os.close(dfd)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     return rep if isinstance(rep, dict) else None
 
@@ -1139,8 +1171,8 @@ def _main(argv: list[str] | None, flag: Any) -> int:
         for d in (s_dir, r_dir):
             try:
                 rb, lb = read_run_dir(d)
-                loaded.append((json.loads(rb), lb))
-            except (OSError, ValueError) as exc:
+                loaded.append((_rvg().strict_json_loads(rb), lb))
+            except (OSError, ValueError, RecursionError) as exc:
                 ap.error(f"{d}: cannot read report.json and serial.log ({exc})")
         (s_rep, s_logb), (r_rep, r_logb) = loaded
         for rep_, drv_ in ((s_rep, "stock"), (r_rep, "rust")):
@@ -1208,7 +1240,7 @@ def _main(argv: list[str] | None, flag: Any) -> int:
     diff_report = _rvg().run_lifecycle(
         out_path, run_id, {"bdfs": bdfs}, lambda: {**do_run(), "bdfs": bdfs},
         flag=flag, phase=phase, tool="vfio_parity_diff", phase_name=phase_name)
-    print(json.dumps(diff_report, indent=2))
+    print(json.dumps(diff_report, indent=2, allow_nan=False))
     return 0 if diff_report["passed"] else 1
 
 if __name__ == "__main__":

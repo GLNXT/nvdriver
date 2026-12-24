@@ -1514,6 +1514,15 @@ def root_refusal(tool: str = "tools/vm/run_vfio_guest.py", rootless: str = "--se
 _RETAINED_DIRS: Dict[Path, int] = {}  # run directory -> fd opened when it was created; closed at exit
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {token!r} is not allowed")
+
+
+def strict_json_loads(raw: str | bytes) -> Any:
+    """Parse strict RFC 8259 JSON, rejecting NaN, Infinity, and -Infinity."""
+    return json.loads(raw, parse_constant=_reject_json_constant)
+
+
 def publish_json(path: Path, obj: Dict[str, Any]) -> None:
     """Atomically replace `path` (inside this run's private directory) with `obj`, working through the
     directory's retained fd: an exclusive mode-0600 temp name, fsync, rename, fsync of the directory."""
@@ -1523,9 +1532,10 @@ def publish_json(path: Path, obj: Dict[str, Any]) -> None:
         dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     tmp = f".{path.name}.{secrets.token_hex(6)}"
     try:
+        payload = json.dumps(obj, indent=2, allow_nan=False) + "\n"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
         with os.fdopen(fd, "w") as fh:
-            fh.write(json.dumps(obj, indent=2) + "\n")
+            fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
         os.rename(tmp, path.name, src_dir_fd=dfd, dst_dir_fd=dfd)
@@ -1742,15 +1752,15 @@ def validate_inputs(args: Any, sys_root: Path = Path("/sys")) -> Optional[str]:
 
 
 def parse_suite_summaries(text: str) -> List[Dict[str, Any]]:
-    """Every `{...}` line of `text` that parses as a JSON object with a `passed` key, in order."""
+    """Every `{...}` line of `text` that parses as a strict JSON object with a `passed` key, in order."""
     found: List[Dict[str, Any]] = []
     for line in text.splitlines():
         t = line.strip()
         if not (t.startswith("{") and t.endswith("}")):
             continue
         try:
-            obj = json.loads(t)
-        except json.JSONDecodeError:
+            obj = strict_json_loads(t)
+        except (json.JSONDecodeError, ValueError, RecursionError):
             continue
         if isinstance(obj, dict) and "passed" in obj:
             found.append(obj)
@@ -3811,7 +3821,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         HOST_STEP_FDS.clear()
         for fd in lock_fds:
             os.close(fd)
-    print(json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2, allow_nan=False))
     return 0 if report["passed"] else 1
 
 

@@ -1101,6 +1101,27 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         self.assertTrue(vfio.suites_passed([{"passed": True}, {"passed": True}]))
         self.assertFalse(vfio.suites_passed([{"passed": None}]))
 
+    def test_suite_summaries_ignore_deeply_nested_and_non_standard_nan_json(self) -> None:
+        deep = "{" + '"a":' * 1500 + "1" + "}" * 1500
+        text = "\n".join([
+            deep,
+            '{"passed": true, "elapsed_ms": NaN}',
+            '{"passed": true, "elapsed_ms": Infinity}',
+            '{"passed": true, "elapsed_ms": -Infinity}',
+            '{"passed": true, "elapsed_ms": 12.5}',
+        ]) + "\n"
+        got = vfio.parse_suite_summaries(text)
+        self.assertEqual(got, [{"passed": True, "elapsed_ms": 12.5}])
+
+    def test_publish_json_rejects_nan_and_infinity_without_leaving_temp_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            out = p / "report.json"
+            for bad in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    vfio.publish_json(out, {"val": bad})
+            self.assertEqual(list(p.iterdir()), [])
+
 
 # ---- decoding and executing the emitted AML -----------------------------------------------------
 #
