@@ -18,6 +18,8 @@
 # Exit 4 comes from tools/dev_health.sh post: the module loaded but /dev/nvidiactl or /dev/nvidia0
 # does not exist (no 70-nvdriver.rules / nvdriver-devnodes.service). Bind the nodes and rerun the
 # health check; no reload retry is needed.
+# Multi-module reloads verify staged module ABI via tools/check_module_pair.py before teardown,
+# which requires python3 and readelf.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 # Opt-in: the reload unbinds a GPU from nvidia_rs, so it must be told which single device it may touch.
@@ -48,6 +50,7 @@ STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 # and flock it to block authorized reloads.
 LOCK_HELPER_DIR=
 LOCK_HELPER_PID=
+LOCK_HELPER_READY=0
 LOCK_HOLD_OPEN=0
 STAGE_DIR=
 REPORT_REMOVED_BRIDGES_ON_EXIT=0
@@ -67,6 +70,9 @@ on_exit() {
         LOCK_HOLD_OPEN=0
     fi
     if [ -n "$LOCK_HELPER_PID" ]; then
+        if [ "$LOCK_HELPER_READY" -eq 0 ]; then
+            kill "$LOCK_HELPER_PID" 2>/dev/null || :
+        fi
         wait "$LOCK_HELPER_PID" 2>/dev/null || :
     fi
     [ -z "$LOCK_HELPER_DIR" ] || rm -rf "$LOCK_HELPER_DIR"
@@ -120,7 +126,7 @@ if command -v flock >/dev/null 2>&1; then
         LOCK_HOLD_OPEN=1
         (
             exec 8<&-
-            sudo sh -c '
+            exec sudo sh -c '
                 umask 077
                 if [ -L "$1" ]; then printf "symlink\n"; exit 1; fi
                 if [ ! -e "$1" ]; then
@@ -137,6 +143,7 @@ if command -v flock >/dev/null 2>&1; then
         ) > "$LOCK_HELPER_DIR/ready" &
         LOCK_HELPER_PID=$!
         IFS= read -r lock_status < "$LOCK_HELPER_DIR/ready" || lock_status=
+        LOCK_HELPER_READY=1
         case "$lock_status" in
         ok) ;;
         busy)
@@ -213,6 +220,15 @@ verify_staged_pair_unchanged() {
     fi
 }
 
+check_staged_pair() {
+    consumer=$1
+    shift
+    if ! python3 -I tools/check_module_pair.py "$consumer" "$@"; then
+        echo "refusing: staged $(basename "$consumer") failed ABI check against staged provider(s); no reload attempted" >&2
+        exit 1
+    fi
+}
+
 verify_staged_set() {
     verify_staged_pair_unchanged "$KO" "$KO_SNAP"
     set -- "$KO_SNAP"
@@ -228,132 +244,51 @@ verify_staged_set() {
         verify_staged_pair_unchanged "$(bridge_ko "$b")" "$STAGE_DIR/new/$b.ko"
         set -- "$@" "$STAGE_DIR/new/$b.ko"
     done
+    for f in "$@"; do
+        if [ "$(head -c 4 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')" != 7f454c46 ]; then
+            echo "refusing: staged $(basename "$f") is not an ELF object; no reload attempted" >&2
+            exit 1
+        fi
+        if command -v readelf >/dev/null 2>&1 && ! readelf -h "$f" >/dev/null 2>&1; then
+            echo "refusing: staged $(basename "$f") is not a valid ELF object; no reload attempted" >&2
+            exit 1
+        fi
+    done
     [ "$#" -gt 1 ] || return 0
     core_vm=$(modinfo -F vermagic "$KO_SNAP" 2>/dev/null) || core_vm=
-    if [ -n "$core_vm" ]; then
-        for snap in "$@"; do
-            [ "$snap" != "$KO_SNAP" ] || continue
-            dep_vm=$(modinfo -F vermagic "$snap" 2>/dev/null) || dep_vm=
+    for snap in "$@"; do
+        [ "$snap" != "$KO_SNAP" ] || continue
+        dep_vm=$(modinfo -F vermagic "$snap" 2>/dev/null) || dep_vm=
+        if [ -n "$core_vm" ] || [ -n "$dep_vm" ]; then
             if [ "$dep_vm" != "$core_vm" ]; then
                 echo "refusing: staged $(basename "$snap") vermagic ($dep_vm) does not match $(basename "$KO_SNAP") ($core_vm); no reload attempted" >&2
                 exit 1
             fi
-        done
+        fi
+    done
+    for req in python3 readelf; do
+        command -v "$req" >/dev/null 2>&1 || {
+            echo "refusing: $req is needed to check staged nv_rs_* symbols and modversion CRCs; no reload attempted" >&2
+            exit 1
+        }
+    done
+    [ -f tools/check_module_pair.py ] || {
+        echo "refusing: missing tools/check_module_pair.py to check staged nv_rs_* symbols and modversion CRCs; no reload attempted" >&2
+        exit 1
+    }
+    if [ "$RELOAD_MODESET" -ne 0 ]; then
+        check_staged_pair "$MODESET_SNAP" "$KO_SNAP"
     fi
-    if command -v python3 >/dev/null 2>&1; then
-        python3 - "$@" <<'PY' || exit 1
-import os
-import struct
-import sys
-
-paths = sys.argv[1:]
-elf_flags = []
-for p in paths:
-    with open(p, "rb") as fh:
-        elf_flags.append(fh.read(4) == b"\x7fELF")
-if not any(elf_flags):
-    sys.exit(0)
-if not all(elf_flags):
-    bad = [os.path.basename(p) for p, ok in zip(paths, elf_flags) if not ok]
-    sys.stderr.write(f"refusing: staged module(s) are not valid ELF objects: {', '.join(bad)}; no reload attempted\n")
-    sys.exit(1)
-
-def parse_ko(path):
-    with open(path, "rb") as fh:
-        data = fh.read()
-    if len(data) < 64 or data[4] != 2 or data[5] != 1:
-        raise ValueError(f"{os.path.basename(path)}: unsupported or truncated ELF64 header")
-    e_shoff = struct.unpack_from("<Q", data, 40)[0]
-    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
-    if e_shoff == 0 or e_shentsize < 64 or e_shoff + 64 > len(data):
-        raise ValueError(f"{os.path.basename(path)}: truncated ELF section table")
-    sh0 = struct.unpack_from("<IIQQQQIIQQ", data, e_shoff)
-    if e_shnum == 0:
-        e_shnum = sh0[5]
-    if e_shstrndx == 0xFFFF:
-        e_shstrndx = sh0[6]
-    if e_shnum == 0 or e_shstrndx >= e_shnum or e_shoff + e_shnum * e_shentsize > len(data):
-        raise ValueError(f"{os.path.basename(path)}: truncated ELF section headers")
-    secs = [struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * e_shentsize) for i in range(e_shnum)]
-    shstr_sh = secs[e_shstrndx]
-    shstr = data[shstr_sh[4] : shstr_sh[4] + shstr_sh[5]]
-    by_name = {}
-    for i, sh in enumerate(secs):
-        no = sh[0]
-        end = shstr.find(b"\0", no)
-        if end >= 0:
-            by_name[shstr[no:end].decode("latin1")] = (i, sh)
-    symtab_info = by_name.get(".symtab")
-    if not symtab_info:
-        raise ValueError(f"{os.path.basename(path)}: missing .symtab")
-    _, sym_sh = symtab_info
-    str_sh = secs[sym_sh[6]]
-    strtab = data[str_sh[4] : str_sh[4] + str_sh[5]]
-    crcs, defined, undef_nv = {}, set(), set()
-    ent = sym_sh[9] or 24
-    for pos in range(sym_sh[4], sym_sh[4] + sym_sh[5], ent):
-        if pos + 24 > len(data):
-            raise ValueError(f"{os.path.basename(path)}: truncated .symtab")
-        st_name, st_info, _other, st_shndx, st_value, _size = struct.unpack_from("<IBBHQQ", data, pos)
-        end = strtab.find(b"\0", st_name)
-        if end < 0:
-            continue
-        name = strtab[st_name:end].decode("latin1")
-        if not name:
-            continue
-        if st_shndx == 0:
-            if name.startswith("nv_rs_"):
-                undef_nv.add(name)
-        elif name.startswith("__crc_"):
-            sym = name[6:]
-            if st_shndx == 0xFFF1:
-                crcs[sym] = st_value & 0xFFFFFFFF
-            elif st_shndx < e_shnum:
-                c_off = secs[st_shndx][4] + st_value
-                if c_off + 4 <= len(data):
-                    crcs[sym] = struct.unpack_from("<I", data, c_off)[0]
-        elif (st_info >> 4) in (1, 2):
-            defined.add(name)
-    req_crcs = {}
-    if "__versions" in by_name:
-        _, vsh = by_name["__versions"]
-        vdata = data[vsh[4] : vsh[4] + vsh[5]]
-        for off in range(0, len(vdata) - 63, 64):
-            crc = struct.unpack_from("<Q", vdata, off)[0] & 0xFFFFFFFF
-            raw = vdata[off + 8 : off + 64].split(b"\0", 1)[0].decode("latin1")
-            if raw:
-                req_crcs[raw] = crc
-    return {"defined": defined, "crcs": crcs, "undef_nv": undef_nv, "req_crcs": req_crcs}
-
-try:
-    parsed = {p: parse_ko(p) for p in paths}
-except Exception as exc:
-    sys.stderr.write(f"refusing: cannot validate staged module set ({exc}); no reload attempted\n")
-    sys.exit(1)
-
-all_defined = set().union(*(info["defined"] for info in parsed.values()))
-all_crcs = {}
-for info in parsed.values():
-    all_crcs.update(info["crcs"])
-
-for path, info in parsed.items():
-    mod = os.path.basename(path)
-    missing = sorted(info["undef_nv"] - all_defined)
-    if missing:
-        sys.stderr.write(
-            f"refusing: staged {mod} references missing symbol(s) in staged set: "
-            f"{', '.join(missing[:5])}; no reload attempted\n"
-        )
-        sys.exit(1)
-    for sym, want in info["req_crcs"].items():
-        if sym in all_crcs and all_crcs[sym] != want:
-            sys.stderr.write(
-                f"refusing: staged {mod} modversion mismatch on {sym} "
-                f"(consumer {want:#010x} != provider {all_crcs[sym]:#010x}); no reload attempted\n"
-            )
-            sys.exit(1)
-PY
+    if [ "$RELOAD_DRM" -ne 0 ]; then
+        if [ "$RELOAD_MODESET" -ne 0 ]; then
+            check_staged_pair "$DRM_SNAP" "$KO_SNAP" "$MODESET_SNAP"
+        else
+            check_staged_pair "$DRM_SNAP" "$KO_SNAP"
+        fi
     fi
+    for b in $BRIDGES; do
+        check_staged_pair "$STAGE_DIR/new/$b.ko" "$KO_SNAP"
+    done
 }
 
 RELOAD_MODESET=0

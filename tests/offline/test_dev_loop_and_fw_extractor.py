@@ -35,10 +35,22 @@ def sandboxed_bind_script(root: Path) -> str:
 STOCK_OBJ = Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary")
 
 
-def build_minimal_ko(*, defined=(), crcs=None, undef=(), versions=None) -> bytes:
+def build_minimal_ko(
+    *,
+    exports=(),
+    defined_only=(),
+    crcs=None,
+    undef=(),
+    versions=None,
+    compact_versions=None,
+    ext_versions=None,
+    note: str = "",
+) -> bytes:
     """Build a minimal little-endian ELF64 .ko for offline ABI validator tests."""
     crcs = crcs or {}
     versions = versions or {}
+    compact_versions = compact_versions or {}
+    ext_versions = ext_versions or {}
 
     def add_str(buf: bytearray, text: str) -> int:
         off = len(buf)
@@ -46,19 +58,25 @@ def build_minimal_ko(*, defined=(), crcs=None, undef=(), versions=None) -> bytes
         return off
 
     shstr = bytearray(b"\x00")
-    sh_names = {
-        ".shstrtab": add_str(shstr, ".shstrtab"),
-        ".strtab": add_str(shstr, ".strtab"),
-        ".symtab": add_str(shstr, ".symtab"),
-        "__kcrctab": add_str(shstr, "__kcrctab"),
-        "__versions": add_str(shstr, "__versions"),
-    }
+    sec_names = [".shstrtab", ".strtab", ".symtab", "__kcrctab", "__ksymtab", ".comment"]
+    if versions or compact_versions:
+        sec_names.append("__versions")
+    if ext_versions:
+        sec_names += ["__version_ext_names", "__version_ext_crcs"]
+    sh_names = {n: add_str(shstr, n) for n in sec_names}
+
     strtab = bytearray(b"\x00")
     kcrctab = bytearray()
+    ksymtab = bytearray()
     syms = [struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)]  # STN_UNDEF
-    for name in defined:
+    for name in list(exports) + list(defined_only):
         no = add_str(strtab, name)
         syms.append(struct.pack("<IBBHQQ", no, 0x10, 0, 1, 0, 0))  # STB_GLOBAL, defined
+    for name in exports:
+        no = add_str(strtab, f"__ksymtab_{name}")
+        off = len(ksymtab)
+        ksymtab.extend(b"\x00" * 12)
+        syms.append(struct.pack("<IBBHQQ", no, 0x10, 0, 5, off, 12))  # section 5 = __ksymtab
     for name, crc in crcs.items():
         no = add_str(strtab, f"__crc_{name}")
         val_off = len(kcrctab)
@@ -68,33 +86,51 @@ def build_minimal_ko(*, defined=(), crcs=None, undef=(), versions=None) -> bytes
         no = add_str(strtab, name)
         syms.append(struct.pack("<IBBHQQ", no, 0x10, 0, 0, 0, 0))  # SHN_UNDEF
     symtab = b"".join(syms)
+    comment = (b"\n" + note.encode("ascii") + b"\n") if note else b""
 
-    ver_bytes = bytearray()
-    for name, crc in versions.items():
-        raw = name.encode("ascii")[:55]
-        ver_bytes.extend(struct.pack("<Q", crc & 0xFFFFFFFF) + raw.ljust(56, b"\x00"))
+    sections = [
+        (".shstrtab", 3, 0, 0, 0, 1, 0, bytes(shstr)),
+        (".strtab", 3, 0, 0, 0, 1, 0, bytes(strtab)),
+        (".symtab", 2, 0, 2, 1, 8, 24, symtab),
+        ("__kcrctab", 1, 2, 0, 0, 4, 0, bytes(kcrctab)),
+        ("__ksymtab", 1, 2, 0, 0, 4, 0, bytes(ksymtab)),
+        (".comment", 1, 0, 0, 0, 1, 0, comment),
+    ]
+    if compact_versions:
+        ver_bytes = bytearray()
+        for name, crc in compact_versions.items():
+            raw = name.encode("ascii") + b"\x00"
+            rec_len = (8 + len(raw) + 3) & ~3
+            ver_bytes.extend(struct.pack("<II", rec_len, crc & 0xFFFFFFFF) + raw.ljust(rec_len - 8, b"\x00"))
+        sections.append(("__versions", 1, 2, 0, 0, 4, 0, bytes(ver_bytes)))
+    elif versions:
+        ver_bytes = bytearray()
+        for name, crc in versions.items():
+            raw = name.encode("ascii")[:55]
+            ver_bytes.extend(struct.pack("<Q", crc & 0xFFFFFFFF) + raw.ljust(56, b"\x00"))
+        sections.append(("__versions", 1, 2, 0, 0, 32, 0, bytes(ver_bytes)))
+    if ext_versions:
+        names_b = bytearray()
+        crcs_b = bytearray()
+        for name, crc in ext_versions.items():
+            names_b.extend(name.encode("ascii") + b"\x00")
+            crcs_b.extend(struct.pack("<I", crc & 0xFFFFFFFF))
+        sections.append(("__version_ext_names", 1, 2, 0, 0, 1, 0, bytes(names_b)))
+        sections.append(("__version_ext_crcs", 1, 2, 0, 0, 4, 0, bytes(crcs_b)))
 
-    # Layout: 64B ELF header + sections + 6 * 64B section headers
-    payloads = [bytes(shstr), bytes(strtab), symtab, bytes(kcrctab), bytes(ver_bytes)]
     body = bytearray(64)
-    offsets = []
-    for blob in payloads:
-        while len(body) % 8:
+    shdrs = [struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)]
+    for name, stype, flags, link, info, align, entsize, blob in sections:
+        while len(body) % max(align, 8):
             body.append(0)
-        offsets.append(len(body))
+        off = len(body)
         body.extend(blob)
+        shdrs.append(
+            struct.pack("<IIQQQQIIQQ", sh_names[name], stype, flags, 0, off, len(blob), link, info, align, entsize)
+        )
     while len(body) % 8:
         body.append(0)
     shoff = len(body)
-
-    shdrs = [
-        struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-        struct.pack("<IIQQQQIIQQ", sh_names[".shstrtab"], 3, 0, 0, offsets[0], len(payloads[0]), 0, 0, 1, 0),
-        struct.pack("<IIQQQQIIQQ", sh_names[".strtab"], 3, 0, 0, offsets[1], len(payloads[1]), 0, 0, 1, 0),
-        struct.pack("<IIQQQQIIQQ", sh_names[".symtab"], 2, 0, 0, offsets[2], len(payloads[2]), 2, 1, 8, 24),
-        struct.pack("<IIQQQQIIQQ", sh_names["__kcrctab"], 1, 2, 0, offsets[3], len(payloads[3]), 0, 0, 4, 0),
-        struct.pack("<IIQQQQIIQQ", sh_names["__versions"], 1, 2, 0, offsets[4], len(payloads[4]), 0, 0, 32, 0),
-    ]
     ehdr = struct.pack(
         "<16sHHIQQQIHHHHHH",
         b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
@@ -147,13 +183,14 @@ class TestDevLoopScripts(unittest.TestCase):
                         drm_rebuilt_srcversion=None, drm_params=None,
                         dkms_modules=None, mutate_on_rmmod=None,
                         mutate_between_stage=False, vermagic_map=None,
-                        elf_modules=None,
+                        elf_modules=None, hide_tools=(),
                         hold_lock=False, lock_symlink=None,
                         lock_readonly_dir=False, check_lock_mode=False):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
             tools.mkdir()
+            (tools / "check_module_pair.py").symlink_to(REPO / "tools/check_module_pair.py")
             bin_dir = root / "bin"
             bin_dir.mkdir()
             (root / "dev").mkdir()
@@ -173,11 +210,11 @@ class TestDevLoopScripts(unittest.TestCase):
                 ms_body = "payload=modeset-new\n"
                 if "nvidia_rs_modeset" in vm:
                     ms_body += f"vermagic={vm['nvidia_rs_modeset']}\n"
-                (root / "nvidia_rs_modeset.ko").write_text(ms_body)
+                (root / "nvidia_rs_modeset.ko").write_bytes(build_minimal_ko(note=ms_body))
             if display_failure:
                 module, status = display_failure
                 (root / "sys/module" / module).mkdir(parents=True, exist_ok=True)
-                (root / f"{module}.ko").write_text(f"payload={module}-new\n")
+                (root / f"{module}.ko").write_bytes(build_minimal_ko(note=f"payload={module}-new\n"))
             if drm_loaded:
                 drm_sys = root / "sys/module/nvidia_rs_drm"
                 drm_sys.mkdir(parents=True, exist_ok=True)
@@ -192,7 +229,7 @@ class TestDevLoopScripts(unittest.TestCase):
                     drm_body += f"srcversion={drm_rebuilt_srcversion}\n"
                 if "nvidia_rs_drm" in vm:
                     drm_body += f"vermagic={vm['nvidia_rs_drm']}\n"
-                (root / "nvidia_rs_drm.ko").write_text(drm_body)
+                (root / "nvidia_rs_drm.ko").write_bytes(build_minimal_ko(note=drm_body))
             if dkms_modules:
                 dkms_dir = root / "dkms"
                 dkms_dir.mkdir()
@@ -213,7 +250,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         body += f"srcversion={rebuilt_srcversion}\n"
                     if bridge in vm:
                         body += f"vermagic={vm[bridge]}\n"
-                    (ko_dir / f"{bridge}.ko").write_text(body)
+                    (ko_dir / f"{bridge}.ko").write_bytes(build_minimal_ko(note=body))
                 if loaded_srcversion:
                     (root / "sys/module" / bridge / "srcversion").write_text(loaded_srcversion + "\n")
                 for holder in (bridge_holders or {}).get(bridge, ()):
@@ -223,7 +260,7 @@ class TestDevLoopScripts(unittest.TestCase):
             core_body = "payload=core-new\n"
             if "nvidia_rs" in vm:
                 core_body += f"vermagic={vm['nvidia_rs']}\n"
-            (root / "driver.ko").write_text(core_body)
+            (root / "driver.ko").write_bytes(build_minimal_ko(note=core_body))
             if elf_modules:
                 for rel_name, blob in elf_modules.items():
                     (root / rel_name).write_bytes(blob)
@@ -364,7 +401,24 @@ class TestDevLoopScripts(unittest.TestCase):
                 lock_path.touch()
                 lock_fd = os.open(lock_path, os.O_RDONLY)
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}", TEST_ROOT=td,
+            if hide_tools:
+                sysbin = root / "sysbin"
+                sysbin.mkdir()
+                hidden = set(hide_tools)
+                for util in (
+                    "sh", "basename", "dirname", "date", "flock", "mktemp", "mkfifo",
+                    "cp", "rm", "mkdir", "cmp", "head", "od", "tr", "cat", "grep", "sed",
+                    "sleep", "touch", "tail", "tee", "python3", "readelf",
+                ):
+                    if util in hidden:
+                        continue
+                    found = shutil.which(util, path=os.defpath)
+                    if found:
+                        (sysbin / util).symlink_to(found)
+                test_path = f"{bin_dir}:{sysbin}"
+            else:
+                test_path = f"{bin_dir}:{os.defpath}"
+            env = dict(os.environ, PATH=test_path, TEST_ROOT=td,
                        TMPDIR=str(tmp_dir),
                        NV_RS_DEV_RELOAD_LOCK=str(lock_path),
                        NV_RS_DEV_RELOAD_BDF=bdf, TEST_PERSISTED=str(int(persisted)),
@@ -613,84 +667,169 @@ class TestDevLoopScripts(unittest.TestCase):
             self.assertNotIn(action, proc.stdout + proc.stderr + calls)
 
     def test_staged_module_set_validates_vermagic_and_elf_abi_before_teardown(self):
-        # Mismatched vermagic across staged modules must refuse before teardown.
-        proc, calls = self.exercise_reload(
-            display_status=0,
-            persisted=True,
-            vermagic_map={
+        # Non-ELF staged files must be refused before teardown on both single- and multi-module sets,
+        # as well as truncated ELF headers.
+        for label, opts in (
+            ("core-only non-ELF", {"elf_modules": {"driver.ko": b"not-an-elf\n"}}),
+            ("core-only truncated ELF", {"elf_modules": {"driver.ko": b"\x7fELFshort"}}),
+            (
+                "all-non-ELF multi-module",
+                {
+                    "display_status": 0,
+                    "elf_modules": {
+                        "driver.ko": b"plain-core\n",
+                        "nvidia_rs_modeset.ko": b"plain-modeset\n",
+                    },
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                proc, calls = self.exercise_reload(persisted=True, **opts)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("not a", proc.stderr)
+                self.assertIn("ELF object", proc.stderr)
+                for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr + calls)
+
+        # Mismatched vermagic across staged modules (including one-sided missing vermagic)
+        # must refuse before teardown.
+        for vm_map in (
+            {
                 "nvidia_rs": "7.0.0-48-generic SMP preempt mod_unload modversions",
                 "nvidia_rs_modeset": "6.8.0-100-generic SMP preempt mod_unload modversions",
             },
-        )
-        self.assertEqual(proc.returncode, 1, proc.stderr)
-        self.assertIn("vermagic", proc.stderr)
-        for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
-            self.assertNotIn(action, proc.stdout + proc.stderr + calls)
+            {
+                "nvidia_rs_modeset": "6.8.0-100-generic SMP preempt mod_unload modversions",
+            },
+        ):
+            with self.subTest(vermagic=vm_map):
+                proc, calls = self.exercise_reload(
+                    display_status=0,
+                    persisted=True,
+                    vermagic_map=vm_map,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("vermagic", proc.stderr)
+                for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr + calls)
 
-        # Real ELF64 consumer/provider symbol & __versions CRC validation:
+        # Missing ABI validator prerequisites (python3 / readelf) must fail closed before teardown
+        # on multi-module reloads instead of silently skipping checks.
+        for missing in ("python3", "readelf"):
+            with self.subTest(missing_tool=missing):
+                proc, calls = self.exercise_reload(
+                    display_status=0,
+                    persisted=True,
+                    hide_tools=(missing,),
+                )
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(f"{missing} is needed", proc.stderr)
+                for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr + calls)
+
+        # Real ELF64 consumer/provider __ksymtab_* export & modversion CRC validation across
+        # fixed, compact, and extended __versions layouts:
         core_ko = build_minimal_ko(
-            defined=("nv_rs_modeset_op", "nv_rs_trace_fail"),
+            exports=("nv_rs_modeset_op", "nv_rs_trace_fail"),
+            defined_only=("nv_rs_internal_only",),
             crcs={"nv_rs_modeset_op": 0x11223344, "nv_rs_trace_fail": 0x55667788},
         )
         modeset_ok = build_minimal_ko(
-            defined=("nv_rs_kms_get_ops_v2",),
+            exports=("nv_rs_kms_get_ops_v2",),
             crcs={"nv_rs_kms_get_ops_v2": 0xAABBCCDD},
             undef=("nv_rs_modeset_op",),
             versions={"nv_rs_modeset_op": 0x11223344},
         )
-        drm_ok = build_minimal_ko(
-            undef=("nv_rs_kms_get_ops_v2", "nv_rs_trace_fail"),
-            versions={"nv_rs_kms_get_ops_v2": 0xAABBCCDD, "nv_rs_trace_fail": 0x55667788},
-        )
-        proc, calls = self.exercise_reload(
-            display_status=0,
-            drm_loaded=True,
-            elf_modules={
-                "driver.ko": core_ko,
-                "nvidia_rs_modeset.ko": modeset_ok,
-                "nvidia_rs_drm.ko": drm_ok,
-            },
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("health:post", calls)
+        for layout, drm_ok in (
+            (
+                "fixed",
+                build_minimal_ko(
+                    undef=("nv_rs_kms_get_ops_v2", "nv_rs_trace_fail"),
+                    versions={"nv_rs_kms_get_ops_v2": 0xAABBCCDD, "nv_rs_trace_fail": 0x55667788},
+                ),
+            ),
+            (
+                "compact",
+                build_minimal_ko(
+                    undef=("nv_rs_kms_get_ops_v2", "nv_rs_trace_fail"),
+                    compact_versions={"nv_rs_kms_get_ops_v2": 0xAABBCCDD, "nv_rs_trace_fail": 0x55667788},
+                ),
+            ),
+            (
+                "extended",
+                build_minimal_ko(
+                    undef=("nv_rs_kms_get_ops_v2", "nv_rs_trace_fail"),
+                    ext_versions={"nv_rs_kms_get_ops_v2": 0xAABBCCDD, "nv_rs_trace_fail": 0x55667788},
+                ),
+            ),
+            (
+                "no-modversions",
+                build_minimal_ko(undef=("nv_rs_kms_get_ops_v2", "nv_rs_trace_fail")),
+            ),
+        ):
+            with self.subTest(ok_layout=layout):
+                proc, calls = self.exercise_reload(
+                    display_status=0,
+                    drm_loaded=True,
+                    elf_modules={
+                        "driver.ko": core_ko,
+                        "nvidia_rs_modeset.ko": modeset_ok,
+                        "nvidia_rs_drm.ko": drm_ok,
+                    },
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("health:post", calls)
 
-        # Mismatched CRC between modeset provider and DRM consumer refuses before teardown.
-        drm_bad_crc = build_minimal_ko(
-            undef=("nv_rs_kms_get_ops_v2",),
-            versions={"nv_rs_kms_get_ops_v2": 0xDEADBEEF},
-        )
-        proc, calls = self.exercise_reload(
-            display_status=0,
-            drm_loaded=True,
-            persisted=True,
-            elf_modules={
-                "driver.ko": core_ko,
-                "nvidia_rs_modeset.ko": modeset_ok,
-                "nvidia_rs_drm.ko": drm_bad_crc,
-            },
-        )
-        self.assertEqual(proc.returncode, 1, proc.stderr)
-        self.assertIn("modversion mismatch on nv_rs_kms_get_ops_v2", proc.stderr)
-        for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
-            self.assertNotIn(action, proc.stdout + proc.stderr + calls)
+        # Mismatched CRC across fixed, compact, and extended layouts must refuse before teardown.
+        for layout, drm_bad_crc in (
+            ("fixed", build_minimal_ko(undef=("nv_rs_kms_get_ops_v2",), versions={"nv_rs_kms_get_ops_v2": 0xDEADBEEF})),
+            (
+                "compact",
+                build_minimal_ko(undef=("nv_rs_kms_get_ops_v2",), compact_versions={"nv_rs_kms_get_ops_v2": 0xDEADBEEF}),
+            ),
+            (
+                "extended",
+                build_minimal_ko(undef=("nv_rs_kms_get_ops_v2",), ext_versions={"nv_rs_kms_get_ops_v2": 0xDEADBEEF}),
+            ),
+        ):
+            with self.subTest(bad_crc_layout=layout):
+                proc, calls = self.exercise_reload(
+                    display_status=0,
+                    drm_loaded=True,
+                    persisted=True,
+                    elf_modules={
+                        "driver.ko": core_ko,
+                        "nvidia_rs_modeset.ko": modeset_ok,
+                        "nvidia_rs_drm.ko": drm_bad_crc,
+                    },
+                )
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("nv_rs_kms_get_ops_v2: imported with CRC 0xdeadbeef", proc.stderr)
+                for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr + calls)
 
-        # Missing exported nv_rs_* symbol refuses before teardown even without CRC mismatch.
-        drm_missing_sym = build_minimal_ko(undef=("nv_rs_kms_missing_export",))
-        proc, calls = self.exercise_reload(
-            display_status=0,
-            drm_loaded=True,
-            persisted=True,
-            elf_modules={
-                "driver.ko": core_ko,
-                "nvidia_rs_modeset.ko": modeset_ok,
-                "nvidia_rs_drm.ko": drm_missing_sym,
-            },
-        )
-        self.assertEqual(proc.returncode, 1, proc.stderr)
-        self.assertIn("references missing symbol(s)", proc.stderr)
-        self.assertIn("nv_rs_kms_missing_export", proc.stderr)
-        for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
-            self.assertNotIn(action, proc.stdout + proc.stderr + calls)
+        # A global symbol without __ksymtab_* export, or a completely missing symbol, must refuse
+        # before teardown.
+        for label, bad_undef in (
+            ("defined-not-exported", "nv_rs_internal_only"),
+            ("missing-export", "nv_rs_kms_missing_export"),
+        ):
+            with self.subTest(export_case=label):
+                drm_bad = build_minimal_ko(undef=(bad_undef,))
+                proc, calls = self.exercise_reload(
+                    display_status=0,
+                    drm_loaded=True,
+                    persisted=True,
+                    elf_modules={
+                        "driver.ko": core_ko,
+                        "nvidia_rs_modeset.ko": modeset_ok,
+                        "nvidia_rs_drm.ko": drm_bad,
+                    },
+                )
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(f"{bad_undef}: imported, but not exported", proc.stderr)
+                for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr + calls)
 
     def test_dev_reload_refuses_concurrent_run_via_flock_and_symlink_lock(self):
         # Fresh reload creates a mode-0600 lock file and releases it on exit.
