@@ -1080,12 +1080,23 @@ def cuda_cleanup_and_mismatch_cases():
         def __init__(self, update_res=0):
             super().__init__()
             self.update_res = update_res
+            self.graph_n = 0
+            self.instantiated_from = None
+            self.updated_with = None
 
         def has(self, name):
             return name == "cuGraphExecUpdate_v2"
 
         def raw(self, name, *a):
+            if name == "cuStreamEndCapture":
+                self.graph_n += 1
+                self.calls.append(name)
+                a[1]._obj.value = 0x300 + self.graph_n
+                return 0
+            if name == "cuGraphInstantiateWithFlags":
+                self.instantiated_from = a[1].value
             if name == "cuGraphExecUpdate_v2":
+                self.updated_with = a[1].value
                 self.calls.append(name)
                 a[2][:4] = struct.pack("<i", self.update_res)
                 return 0
@@ -1096,6 +1107,17 @@ def cuda_cleanup_and_mismatch_cases():
     reads = iter([5, 5, 1])
     g.d2h = lambda p, n: struct.pack(f"<{n // 4}I", *([next(reads)] * (n // 4)))
     must("exec update + relaunch ok" in m.check_graph(g) and len(g.freed) == 2, g.freed)
+    must(cu.instantiated_from == 0x301 and cu.updated_with == 0x302, (cu.instantiated_from, cu.updated_with))
+    must(cu.calls.count("cuGraphLaunch") == 6, cu.calls)
+    update_idx = cu.calls.index("cuGraphExecUpdate_v2")
+    must("cuGraphLaunch" in cu.calls[update_idx + 1:], cu.calls)
+
+    cu = GraphUpdateCU(update_res=0)
+    g = FakeG(cu)
+    reads = iter([5, 5, 9])
+    g.d2h = lambda p, n: struct.pack(f"<{n // 4}I", *([next(reads)] * (n // 4)))
+    expect(m.check_graph, g, "graph update relaunch wrong")
+    must(len(g.freed) == 2 and "cuGraphExecDestroy" in cu.calls, (g.freed, cu.calls))
 
     cu = GraphUpdateCU(update_res=2)
     g = FakeG(cu)
@@ -1156,15 +1178,21 @@ def cuda_cleanup_and_mismatch_cases():
     finally:
         m.run_child = orig_run_child
 
-    # check_vec_add / check_fp64_int32_shfl / check_vmm: data mismatch fails and frees buffers
+    # check_vec_add / check_fp64_int32_shfl: data mismatch fails and frees all g.alloc buffers
     for fn, msg in ((m.check_vec_add, "vec_add mismatch"),
-                    (m.check_fp64_int32_shfl, "mix mismatch"),
-                    (m.check_vmm, "VMM mapped buffer")):
+                    (m.check_fp64_int32_shfl, "mix mismatch")):
         cu = FakeCU()
         g = FakeG(cu)
         g.d2h = lambda p, n: bytes(n)
         expect(fn, g, msg)
-        must(sorted(g.freed) == sorted(g.allocated), (fn.__name__, g.allocated, g.freed))
+        must(g.allocated and sorted(g.freed) == sorted(g.allocated), (fn.__name__, g.allocated, g.freed))
+
+    # check_vmm: data mismatch fails and unmaps, releases handle, and frees reserved VA
+    cu = FakeCU()
+    g = FakeG(cu)
+    g.d2h = lambda p, n: bytes(n)
+    expect(m.check_vmm, g, "VMM mapped buffer")
+    must("cuMemUnmap" in cu.calls and "cuMemRelease" in cu.calls and "cuMemAddressFree" in cu.calls, cu.calls)
 
 
 def main():
