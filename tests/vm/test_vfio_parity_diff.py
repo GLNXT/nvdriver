@@ -393,6 +393,8 @@ class VfioParityDiffTests(unittest.TestCase):
             "coop_skipped": True,
             "wmma_shfl_skipped": False,
             "nvkms_skipped": 0,
+            "float_zero_skipped": 0.0,
+            "float_one_skipped": 1.0,
             "ipc_unsupported": True,
             "nested": {"llama_skipped": "missing model", "ok_skipped": ""},
         })
@@ -401,7 +403,7 @@ class VfioParityDiffTests(unittest.TestCase):
         self.assertTrue(res["passed"])
         self.assertEqual(
             res["not_exercised"],
-            ["suite.coop_skipped", "suite.ipc_unsupported", "suite.nested.llama_skipped"],
+            ["suite.coop_skipped", "suite.float_one_skipped", "suite.ipc_unsupported", "suite.nested.llama_skipped"],
         )
 
     def test_verdict_problem_and_compare_only_reject_teardown_unconfirmed_and_nan(self) -> None:

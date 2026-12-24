@@ -640,11 +640,7 @@ def _suite_skips(summaries: list[dict[str, Any]]) -> list[str]:
             for k, v in obj.items():
                 path = f"{prefix}.{k}" if prefix else str(k)
                 if isinstance(k, str) and (k.endswith("_skipped") or k.endswith("_unsupported")):
-                    if (
-                        v is True
-                        or (isinstance(v, str) and v.strip())
-                        or (isinstance(v, int) and not isinstance(v, bool) and v > 0)
-                    ):
+                    if bool(v):
                         found.add(f"suite.{path}")
                 elif isinstance(v, (dict, list)):
                     walk(v, path)

@@ -1102,12 +1102,17 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         self.assertFalse(vfio.suites_passed([{"passed": None}]))
 
     def test_suite_summaries_ignore_deeply_nested_and_non_standard_nan_json(self) -> None:
-        deep = "{" + '"a":' * 1500 + "1" + "}" * 1500
+        depth = max(10_000, sys.getrecursionlimit() * 10)
+        deep = '{"passed":true,"a":' + "[" * depth + "1" + "]" * depth + "}"
+        with self.assertRaises(RecursionError):
+            vfio.strict_json_loads(deep)
         text = "\n".join([
             deep,
             '{"passed": true, "elapsed_ms": NaN}',
             '{"passed": true, "elapsed_ms": Infinity}',
             '{"passed": true, "elapsed_ms": -Infinity}',
+            '{"passed": true, "elapsed_ms": 1e400}',
+            '{"passed": true, "elapsed_ms": -1e400}',
             '{"passed": true, "elapsed_ms": 12.5}',
         ]) + "\n"
         got = vfio.parse_suite_summaries(text)

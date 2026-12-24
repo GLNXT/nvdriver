@@ -1518,9 +1518,16 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-standard JSON constant {token!r} is not allowed")
 
 
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON number {token!r} is not allowed")
+    return val
+
+
 def strict_json_loads(raw: str | bytes) -> Any:
-    """Parse strict RFC 8259 JSON, rejecting NaN, Infinity, and -Infinity."""
-    return json.loads(raw, parse_constant=_reject_json_constant)
+    """Parse strict RFC 8259 JSON, rejecting NaN, Infinity, -Infinity, and overflowing floats."""
+    return json.loads(raw, parse_constant=_reject_json_constant, parse_float=_parse_finite_float)
 
 
 def publish_json(path: Path, obj: Dict[str, Any]) -> None:
