@@ -1088,11 +1088,18 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu) { (void)gpu_id; return (uintptr_t)cpu; }
 int nv_rs_uvm_cached_dma_prefix(u32 gpu_id, void *const *cpu_pages, u64 first_dma, u32 count)
 {
-    (void)gpu_id;
-    (void)first_dma;
-    if (!cpu_pages || !count || count > 32 || !cpu_pages[0])
+    if (!cpu_pages || !count || count > 32 || !first_dma)
         return -1;
-    return 0;
+    for (u32 i = 0; i < count; i++) {
+        if (!cpu_pages[i])
+            return -1;
+        u64 off = (u64)i * 4096ULL;
+        if (first_dma > (~(u64)0) - off)
+            return -1;
+        if (nv_rs_uvm_cpu_to_dma(gpu_id, cpu_pages[i]) != first_dma + off)
+            return -1;
+    }
+    return (int)count;
 }
 static u32 test_uvm_inserted_pages;
 static int test_uvm_insert_page_rc;
