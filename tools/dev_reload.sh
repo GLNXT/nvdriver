@@ -18,8 +18,8 @@
 # Exit 4 comes from tools/dev_health.sh post: the module loaded but /dev/nvidiactl or /dev/nvidia0
 # does not exist (no 70-nvdriver.rules / nvdriver-devnodes.service). Bind the nodes and rerun the
 # health check; no reload retry is needed.
-# Multi-module reloads verify staged module ABI via tools/check_module_pair.py before teardown,
-# which requires python3 and readelf.
+# Staged ELF modules (section table and symbol table) are validated with readelf before
+# teardown; multi-module reloads also verify ABI via tools/check_module_pair.py (requires python3).
 set -u
 cd "$(dirname "$0")/.." || exit 2
 # Opt-in: the reload unbinds a GPU from nvidia_rs, so it must be told which single device it may touch.
@@ -244,13 +244,27 @@ verify_staged_set() {
         verify_staged_pair_unchanged "$(bridge_ko "$b")" "$STAGE_DIR/new/$b.ko"
         set -- "$@" "$STAGE_DIR/new/$b.ko"
     done
+    command -v readelf >/dev/null 2>&1 || {
+        echo "refusing: readelf is needed to validate staged ELF modules; no reload attempted" >&2
+        exit 1
+    }
     for f in "$@"; do
         if [ "$(head -c 4 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')" != 7f454c46 ]; then
             echo "refusing: staged $(basename "$f") is not an ELF object; no reload attempted" >&2
             exit 1
         fi
-        if command -v readelf >/dev/null 2>&1 && ! readelf -h "$f" >/dev/null 2>&1; then
+        diag=$(LC_ALL=C readelf -SW "$f" 2>&1) || {
             echo "refusing: staged $(basename "$f") is not a valid ELF object; no reload attempted" >&2
+            exit 1
+        }
+        case "$diag" in
+        *Error:*)
+            echo "refusing: staged $(basename "$f") has an unreadable section table; no reload attempted" >&2
+            exit 1
+            ;;
+        esac
+        if ! printf '%s\n' "$diag" | grep -q '[[:space:]]SYMTAB[[:space:]]'; then
+            echo "refusing: staged $(basename "$f") is missing a symbol table; no reload attempted" >&2
             exit 1
         fi
     done
@@ -266,12 +280,10 @@ verify_staged_set() {
             fi
         fi
     done
-    for req in python3 readelf; do
-        command -v "$req" >/dev/null 2>&1 || {
-            echo "refusing: $req is needed to check staged nv_rs_* symbols and modversion CRCs; no reload attempted" >&2
-            exit 1
-        }
-    done
+    command -v python3 >/dev/null 2>&1 || {
+        echo "refusing: python3 is needed to check staged nv_rs_* symbols and modversion CRCs; no reload attempted" >&2
+        exit 1
+    }
     [ -f tools/check_module_pair.py ] || {
         echo "refusing: missing tools/check_module_pair.py to check staged nv_rs_* symbols and modversion CRCs; no reload attempted" >&2
         exit 1

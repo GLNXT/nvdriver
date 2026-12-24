@@ -45,6 +45,7 @@ def build_minimal_ko(
     compact_versions=None,
     ext_versions=None,
     note: str = "",
+    include_symtab: bool = True,
 ) -> bytes:
     """Build a minimal little-endian ELF64 .ko for offline ABI validator tests."""
     crcs = crcs or {}
@@ -58,7 +59,10 @@ def build_minimal_ko(
         return off
 
     shstr = bytearray(b"\x00")
-    sec_names = [".shstrtab", ".strtab", ".symtab", "__kcrctab", "__ksymtab", ".comment"]
+    sec_names = [".shstrtab", ".strtab"]
+    if include_symtab:
+        sec_names.append(".symtab")
+    sec_names += ["__kcrctab", "__ksymtab", ".comment"]
     if versions or compact_versions:
         sec_names.append("__versions")
     if ext_versions:
@@ -91,7 +95,10 @@ def build_minimal_ko(
     sections = [
         (".shstrtab", 3, 0, 0, 0, 1, 0, bytes(shstr)),
         (".strtab", 3, 0, 0, 0, 1, 0, bytes(strtab)),
-        (".symtab", 2, 0, 2, 1, 8, 24, symtab),
+    ]
+    if include_symtab:
+        sections.append((".symtab", 2, 0, 2, 1, 8, 24, symtab))
+    sections += [
         ("__kcrctab", 1, 2, 0, 0, 4, 0, bytes(kcrctab)),
         ("__ksymtab", 1, 2, 0, 0, 4, 0, bytes(ksymtab)),
         (".comment", 1, 0, 0, 0, 1, 0, comment),
@@ -667,11 +674,26 @@ class TestDevLoopScripts(unittest.TestCase):
             self.assertNotIn(action, proc.stdout + proc.stderr + calls)
 
     def test_staged_module_set_validates_vermagic_and_elf_abi_before_teardown(self):
-        # Non-ELF staged files must be refused before teardown on both single- and multi-module sets,
-        # as well as truncated ELF headers.
-        for label, opts in (
-            ("core-only non-ELF", {"elf_modules": {"driver.ko": b"not-an-elf\n"}}),
-            ("core-only truncated ELF", {"elf_modules": {"driver.ko": b"\x7fELFshort"}}),
+        # Non-ELF staged files, truncated ELF headers/section tables, and stripped modules
+        # lacking a symbol table must be refused before teardown on both single- and multi-module sets.
+        valid_ko = build_minimal_ko(exports=("nv_rs_modeset_op",))
+        stripped_ko = build_minimal_ko(include_symtab=False)
+        for label, opts, expected_err in (
+            ("core-only non-ELF", {"elf_modules": {"driver.ko": b"not-an-elf\n"}}, "ELF object"),
+            ("core-only truncated ELF header", {"elf_modules": {"driver.ko": b"\x7fELFshort"}}, "ELF object"),
+            ("core-only truncated section table", {"elf_modules": {"driver.ko": valid_ko[:160]}}, "section table"),
+            ("core-only stripped symtab", {"elf_modules": {"driver.ko": stripped_ko}}, "missing a symbol table"),
+            (
+                "stripped consumer multi-module",
+                {
+                    "display_status": 0,
+                    "elf_modules": {
+                        "driver.ko": valid_ko,
+                        "nvidia_rs_modeset.ko": stripped_ko,
+                    },
+                },
+                "missing a symbol table",
+            ),
             (
                 "all-non-ELF multi-module",
                 {
@@ -681,13 +703,13 @@ class TestDevLoopScripts(unittest.TestCase):
                         "nvidia_rs_modeset.ko": b"plain-modeset\n",
                     },
                 },
+                "ELF object",
             ),
         ):
             with self.subTest(case=label):
                 proc, calls = self.exercise_reload(persisted=True, **opts)
                 self.assertEqual(proc.returncode, 1, proc.stderr)
-                self.assertIn("not a", proc.stderr)
-                self.assertIn("ELF object", proc.stderr)
+                self.assertIn(expected_err, proc.stderr)
                 for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
                     self.assertNotIn(action, proc.stdout + proc.stderr + calls)
 
@@ -713,14 +735,18 @@ class TestDevLoopScripts(unittest.TestCase):
                 for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
                     self.assertNotIn(action, proc.stdout + proc.stderr + calls)
 
-        # Missing ABI validator prerequisites (python3 / readelf) must fail closed before teardown
-        # on multi-module reloads instead of silently skipping checks.
-        for missing in ("python3", "readelf"):
-            with self.subTest(missing_tool=missing):
+        # Missing ABI/ELF validator prerequisites must fail closed before teardown (readelf on
+        # both single- and multi-module reloads; python3 on multi-module reloads).
+        for missing, opts in (
+            ("readelf", {}),
+            ("readelf", {"display_status": 0}),
+            ("python3", {"display_status": 0}),
+        ):
+            with self.subTest(missing_tool=missing, multi=bool(opts)):
                 proc, calls = self.exercise_reload(
-                    display_status=0,
                     persisted=True,
                     hide_tools=(missing,),
+                    **opts,
                 )
                 self.assertEqual(proc.returncode, 1, proc.stderr)
                 self.assertIn(f"{missing} is needed", proc.stderr)
