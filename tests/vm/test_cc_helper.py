@@ -41,6 +41,25 @@ class CcHelperTests(unittest.TestCase):
             ["/tmp/cc dir/my cc", "-std=c11"],
         )
 
+    def test_resolves_relative_compiler_paths_for_cwd_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as other_cwd:
+            wrapper_dir = Path(td) / "cc dir"
+            wrapper_dir.mkdir()
+            wrapper = wrapper_dir / "my cc"
+            wrapper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(td)
+                expected = os.path.join(os.getcwd(), "cc dir", "my cc")
+                bare = cc_cmd({"CC": "./cc dir/my cc"})
+                quoted = cc_cmd({"CC": "'./cc dir/my cc' -std=c11"})
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual(bare, [expected])
+            self.assertEqual(quoted, [expected, "-std=c11"])
+            subprocess.run(bare, cwd=other_cwd, check=True)
+
     def test_reads_process_environ_when_env_is_none(self) -> None:
         with mock.patch.dict(os.environ, {"CC": "env cc -O1"}, clear=False):
             self.assertEqual(cc_cmd(), ["env", "cc", "-O1"])
