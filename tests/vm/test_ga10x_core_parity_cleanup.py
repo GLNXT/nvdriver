@@ -945,12 +945,19 @@ def child_main_cases():
             return self.fail.get(name, 0)
 
     ipc_args = argparse.Namespace(mode="ipc", mem_handle="aa" * 64, evt_handle="bb" * 64)
-    good_buf = lambda p, n: struct.pack(f"<{n // 4}I", *[i * 7 + 3 + m.IPC_PRE_INCS for i in range(n // 4)])
-    stale_buf = lambda p, n: struct.pack(f"<{n // 4}I", *[i * 7 + 3 for i in range(n // 4)])
+
+    def _ipc_buf(offset):
+        return lambda p, n: struct.pack(f"<{n // 4}I", *[i * 7 + 3 + offset for i in range(n // 4)])
+
+    good_buf = _ipc_buf(m.IPC_PRE_INCS)
+    stale_buf = _ipc_buf(0)
+
+    def synced_buf(cu_obj):
+        return lambda p, n: good_buf(p, n) if "cuEventSynchronize" in cu_obj.calls else stale_buf(p, n)
 
     # happy path: query returns 600 (pending), wait orders buffer, launches inc_u32, cleans up
     cu = IpcChildCU(query_rc=600)
-    g = make_child_gpu(cu, d2h_fn=good_buf)
+    g = make_child_gpu(cu, d2h_fn=synced_buf(cu))
     out = io.StringIO()
     with patch.object(m, "Gpu", return_value=g), contextlib.redirect_stdout(out):
         m.child_main(ipc_args)
@@ -1007,7 +1014,7 @@ def child_main_cases():
 
     # cleanup error after body succeeded must fail without printing IPC_CHILD_OK
     cu = IpcChildCU(fail={"cuIpcCloseMemHandle": 1}, query_rc=600)
-    g = make_child_gpu(cu, d2h_fn=good_buf)
+    g = make_child_gpu(cu, d2h_fn=synced_buf(cu))
     out = io.StringIO()
     with patch.object(m, "Gpu", return_value=g), contextlib.redirect_stdout(out):
         try:
@@ -1053,9 +1060,19 @@ def cuda_cleanup_and_mismatch_cases():
                 self.null_stream_calls.append(name)
             return self.fail.get(name, 0)
 
+    def make_stream_gpu(cu_obj):
+        gpu = FakeG(cu_obj)
+
+        def alloc(_n):
+            addr = ctypes.c_uint64(0x1000 + len(gpu.allocated) * 0x10000)
+            gpu.allocated.append(addr)
+            return addr
+
+        gpu.alloc = alloc
+        return gpu
+
     cu = StreamFailCU(fail_stream_at=5)
-    g = FakeG(cu)
-    g.alloc = lambda n: (g.allocated.append(ctypes.c_uint64(0x1000 + len(g.allocated) * 0x10000)), g.allocated[-1])[1]
+    g = make_stream_gpu(cu)
     expect(m.check_streams_pinned, g, "cuStreamCreate")
     must(not cu.null_stream_calls, f"NULL stream passed to cleanup: {cu.null_stream_calls}")
     must(cu.calls.count("cuStreamDestroy_v2") == 4 and cu.calls.count("cuEventDestroy_v2") == 4
@@ -1063,8 +1080,7 @@ def cuda_cleanup_and_mismatch_cases():
 
     # check_streams_pinned: data mismatch (dst left zeroed) fails and cleans up all 5 streams + 9 host bufs
     cu = StreamFailCU()
-    g = FakeG(cu)
-    g.alloc = lambda n: (g.allocated.append(ctypes.c_uint64(0x1000 + len(g.allocated) * 0x10000)), g.allocated[-1])[1]
+    g = make_stream_gpu(cu)
     expect(m.check_streams_pinned, g, "async D2H result mismatch")
     must(cu.calls.count("cuStreamDestroy_v2") == 5 and cu.calls.count("cuEventDestroy_v2") == 4
          and cu.calls.count("cuMemFreeHost") == 9 and len(g.freed) == 5, (cu.calls, g.freed))
