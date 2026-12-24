@@ -9347,6 +9347,7 @@ mod tests {
         fn nv_rs_test_uvm_procfs_calls(add: *mut u32, remove: *mut u32);
         fn nv_rs_test_uvm_procfs_last_gpu_id() -> u32;
         fn nv_rs_test_uvm_procfs_added_retained(slot: u32) -> u64;
+        fn nv_rs_test_uvm_cached_dma_prefix_cap(cap: u32);
     }
 
     /// Every UUID is on a device (`gpu_id` 0).
@@ -16247,6 +16248,7 @@ mod tests {
     struct PendingUnmapTestCleanup {
         saved_file: usize,
         saved_vma: *mut c_void,
+        owned_active_slot: Option<usize>,
     }
 
     impl PendingUnmapTestCleanup {
@@ -16264,7 +16266,12 @@ mod tests {
             Self {
                 saved_file,
                 saved_vma,
+                owned_active_slot: None,
             }
+        }
+
+        fn track_owned_active_slot(&mut self, slot: usize) {
+            self.owned_active_slot = Some(slot);
         }
     }
 
@@ -16274,12 +16281,19 @@ mod tests {
             TLB_FLUSH_PENDING.store(false, core::sync::atomic::Ordering::Release);
             // SAFETY: `PageTreesTestGuard` serializes `PAGE_TREES`, `SEM_POOLS`, and
             // `MANAGED_RANGES`; end the mutable borrow of `PAGE_TREES` before calling
-            // `nv_rs_uvm_drain_deferred_frees`.
+            // `free_managed_range_slot` / `nv_rs_uvm_drain_deferred_frees`.
             unsafe {
+                nv_rs_test_uvm_cached_dma_prefix_cap(0);
                 {
                     for tree in (*ptr::addr_of_mut!(PAGE_TREES)).iter_mut() {
                         tree.hold = TreeHold::Normal;
                         tree.vid_lost = false;
+                    }
+                }
+                if let Some(slot) = self.owned_active_slot {
+                    let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
+                    if let Some(range) = ranges.as_mut_slice().get_mut(slot) {
+                        free_managed_range_slot(range, true);
                     }
                 }
                 let _ = with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees());
@@ -16563,7 +16577,7 @@ mod tests {
         const BASE_EXT: u64 = BASE_CH + 3 * PAGE_4K;
         const VAS: [u64; 4] = [BASE_CH, BASE_SEM, BASE_PREFETCH, BASE_EXT];
 
-        let _cleanup = PendingUnmapTestCleanup::with_owner(OWNER, ptr::null_mut());
+        let mut cleanup = PendingUnmapTestCleanup::with_owner(OWNER, ptr::null_mut());
         let old_pte = expected_sysmem_pte(0x0000_0003_1234_0000, false);
         let initial: [(u64, u64); 4] = VAS.map(|va| (va, old_pte));
         assert_eq!(
@@ -16621,12 +16635,13 @@ mod tests {
             Ok(status::OK)
         );
 
-        // 3) Managed prefetch onto a single GPU.
+        // 3) Managed prefetch onto a single GPU (tracked for owned backing release on cleanup).
         // SAFETY: serialized under `PageTreesTestGuard`; allocates a live 1-page active managed range.
-        unsafe {
+        let prefetch_slot = unsafe {
             let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
-            let _ = push_managed_page(ranges, OWNER, BASE_PREFETCH);
-        }
+            push_managed_page(ranges, OWNER, BASE_PREFETCH).0
+        };
+        cleanup.track_owned_active_slot(prefetch_slot);
         assert_eq!(
             backend.managed_prefetch_gpu(TOK_HELD, BASE_PREFETCH, PAGE_4K),
             Ok(status::BUSY_RETRY)
@@ -16762,19 +16777,22 @@ mod tests {
         const TOK_PARTIAL: u64 = 0x3_0404;
         const BASE_2M: u64 = 0x0000_7fd5_c000_0000;
         const NONCONTIG_2M: u64 = BASE_2M + PAGE_2M;
+        const SHORT_PREFIX_2M: u64 = BASE_2M + 2 * PAGE_2M;
         const FAULT_PAGE0: u64 = BASE_2M;
         const PENDING_PAGE1: u64 = BASE_2M + PAGE_4K;
 
-        // Synthetic 2 MiB-aligned 512-page backing arrays: `fake_pages` is contiguous;
-        // `noncontig_pages` breaks contiguity at page 200 to verify negative coalescing.
+        // Synthetic 2 MiB-aligned 512-page backing arrays: `fake_pages` and `short_prefix_pages`
+        // are contiguous; `noncontig_pages` breaks contiguity at page 200 to verify negative coalescing.
         // Declared before `_cleanup` so `_cleanup` drops first and clears `MANAGED_RANGES` first.
-        let mut fake_pages: std::vec::Vec<*mut c_void> = (0..512u64)
-            .map(|i| (0x0000_0004_0000_0000u64 + i * PAGE_4K) as *mut c_void)
-            .collect();
-        let mut noncontig_pages: std::vec::Vec<*mut c_void> = (0..512u64)
-            .map(|i| (0x0000_0004_2000_0000u64 + i * PAGE_4K) as *mut c_void)
-            .collect();
+        let make_2m_backing = |base_pa: u64| -> std::vec::Vec<*mut c_void> {
+            (0..512u64)
+                .map(|i| (base_pa + i * PAGE_4K) as *mut c_void)
+                .collect()
+        };
+        let mut fake_pages = make_2m_backing(0x0000_0004_0000_0000);
+        let mut noncontig_pages = make_2m_backing(0x0000_0004_2000_0000);
         noncontig_pages[200] = (0x0000_0004_2000_0000u64 + 600 * PAGE_4K) as *mut c_void;
+        let mut short_prefix_pages = make_2m_backing(0x0000_0004_4000_0000);
 
         let _cleanup = PendingUnmapTestCleanup::with_owner(OWNER, ptr::null_mut());
         assert_eq!(alloc_pending_unmap_test_tree(TOK_KEPT, GPU_KEPT, TreeHold::Kept, &[]), 0);
@@ -16800,6 +16818,7 @@ mod tests {
             for (base, ptr) in [
                 (BASE_2M, fake_pages.as_mut_ptr()),
                 (NONCONTIG_2M, noncontig_pages.as_mut_ptr()),
+                (SHORT_PREFIX_2M, short_prefix_pages.as_mut_ptr()),
             ] {
                 assert!(
                     ranges
@@ -16937,6 +16956,22 @@ mod tests {
             read_pte_4k_in_tree(2, NONCONTIG_2M),
             0,
             "non-contiguous range falls back to a 4 KiB PTE"
+        );
+
+        // 4) Short positive cached-DMA prefix (cache miss mid-batch) resumes via scalar
+        //    `nv_rs_uvm_cpu_to_dma` and still coalesces a contiguous 2 MiB range cleanly.
+        // SAFETY: sets thread-local stub cap; reset to 0 by `PendingUnmapTestCleanup::drop`.
+        unsafe { nv_rs_test_uvm_cached_dma_prefix_cap(5) };
+        assert!(matches!(
+            ManagedFaultMapper {
+                faulting_gpu_id: GPU_HEALTHY,
+            }
+            .map_fault_page(&make_fault(SHORT_PREFIX_2M)),
+            FaultMapResult::Mapped { .. }
+        ));
+        assert!(
+            is_2m_mapped(2, SHORT_PREFIX_2M),
+            "short cached DMA prefix must resume scalar verification and coalesce contiguous 2 MiB range"
         );
     }
 
