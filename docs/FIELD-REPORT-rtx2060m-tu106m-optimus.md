@@ -21,9 +21,9 @@ GeForce RTX 2060 Mobile (TU106M, `10de:1f15`, rev a1), 6 GiB GDDR6, VBIOS `90.06
 - [x] First-open bring-up completes on a card with no GSP boot since the stock driver's last use (cold for nvdriver; the card had been driven by stock 620.85.02 earlier in the same boot).
 - [x] `nvidia-smi` and live telemetry (hwmon).
 - [x] `cuInit(0)` / CUDA parity suite passes (37/37).
-- [x] NVENC/NVDEC bitstream parity passes (H.264 + HEVC encode + decode).
+- [x] NVENC/NVDEC functional passes (H.264 + HEVC encode + decode; hashes not compared with stock).
 - [x] 10/10 warm reloads via `tools/dev_reload.sh` (GSP-RM up 0x38e–0x396 = 910–918 ms each, `booter-unload result 0` each, `initstate: live`, `nvidia-smi` OK after every reload).
-- [x] Vulkan rendering on the GPU through the 195 compat nodes (a real game renders; scanout does not — see below).
+- [x] Vulkan probe passes on the GPU through the 195 compat nodes (4096/4096 pixels). A real game keeps the GPU busy, but its window stays black and its frames were not verified — see below.
 
 ### Bring-up (cold, 580.178.04) `[O]`
 ```
@@ -90,8 +90,8 @@ First TU106 NVENC/NVDEC result I know of (the guide lists TU117 only). Both H.26
 
 ### What works
 - Cold GSP-RM 580.178.04 bring-up on a **mobile TU106M** without the #1252 halt.
-- `nvidia-smi`/NVML, hwmon, CUDA parity 37/37 (two identical runs), NVENC/NVDEC bitstream parity.
-- Vulkan rendering through the 195 compat nodes, including a real Proton/DXVK game at 40% GPU load.
+- `nvidia-smi`/NVML, hwmon, CUDA parity 37/37 (two identical runs), NVENC/NVDEC functional passes for H.264 and HEVC.
+- The Vulkan probe through the 195 compat nodes. A real Proton/DXVK game reaches 40% GPU load; its frame output is not verified.
 - Stock 620.85.02 userspace coexists with the 580 GSP-RM for the above (with the documented telemetry noise).
 - **S3 suspend/resume** works: `systemctl suspend` → GPU to S3 → resume → full re-init (BAR1 window, GR0 context buffers, runlists GR0/CE2/NVDEC0/NVENC0, CE scrubber, RUSD buffer, `SET_POWERSTATE (battery)`), module stays `live`, `nvidia-smi` reports P0 again, no oops (tainted unchanged). First S3 result on mobile Turing I know of; the guide lists RTD3/S3 VRAM preservation as a ported subsystem but does not mark it verified on TU106M. `[O]`
 
@@ -100,7 +100,7 @@ First TU106 NVENC/NVDEC result I know of (the guide lists TU117 only). Both H.26
 - **10/10 PASS**, ~7.1 s each.
 - Every cycle logs `booter-unload: result 0 ... 0` before the teardown and `GSP-RM up: 0x38e–0x396 = 910–918 ms, result 0` after the reload; `initstate: live` and `nvidia-smi` (P0) succeed after every one.
 - The desktop session (Hyprland on the iGPU + Hermes) is restarted automatically after the run; the GPU returns to P8 idle.
-- **No leak trend** over 10 completed reloads plus 2 additional sampled cycles: `Slab` (517008 kB), `SUnreclaim` (245192 kB) and `Percpu` (9984 kB) are constant across baseline → reload-1 → reload-2; `VmallocUsed` moves within +80 kB of its baseline (135636 → 135716 → 135700 kB), inside the ±700 kB band the TU117 report treats as no-trend. The 10 completed reloads are the 10/10 PASS cycle above; the 2 additional sampled cycles returned rc=1 because the pre-reload health check ran while the desktop session was already stopped, but the module stayed `live` and the meminfo samples are valid. `[O]`
+- **Memory across reloads: no result.** `Slab`, `SUnreclaim`, `Percpu` and `VmallocUsed` are given for 2 additional cycles, not for the 10 reloads above. Both cycles ended with rc=1 at the pre-reload health check, before any unbind or `rmmod`, so the module was not reloaded and stayed `live`. As idle samples they are steady: `Slab` 517008 kB, `SUnreclaim` 245192 kB and `Percpu` 9984 kB in all three, `VmallocUsed` 135636, 135716 and 135700 kB. They do not show whether a reload leaks memory. `[O]`
 
 ### What fails / not tested
 - **Present/scanout**: black game window — no NVIDIA DRM render node (Optimus Stage 1/2 not enabled; Turing display untested on silicon).
